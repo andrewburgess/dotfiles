@@ -7,10 +7,11 @@ import { VolumePopup, VOLUME_POPUP, VOLUME_HOVER_KEY, VOLUME_OPEN_KEY, VOLUME_CL
 const SPOTIFY_POLL_MS = 3000;
 
 // The `is running` guard keeps polling from launching Spotify when it's closed.
+// Podcast episodes have an empty artist; their show name comes back as the album.
 const SPOTIFY_READ = `if application "Spotify" is running then
   tell application "Spotify"
     if player state is stopped then return "stopped"
-    return (player state as string) & linefeed & (artist of current track) & linefeed & (name of current track) & linefeed & (sound volume as string)
+    return (player state as string) & linefeed & (artist of current track) & linefeed & (name of current track) & linefeed & (sound volume as string) & linefeed & (album of current track)
   end tell
 end if
 return "closed"`;
@@ -61,8 +62,8 @@ export default class MyStatus extends View {
   refreshSpotify(cx) {
     cx.spawn(async (cx) => {
       const r = await exec("osascript", ["-e", SPOTIFY_READ]);
-      const [state, artist, track, volume] = r.code === 0 ? r.stdout.trim().split("\n") : [];
-      const next = state === "playing" || state === "paused" ? { playing: state === "playing", artist, track, volume: Number(volume) } : null;
+      const [state, artist, track, volume, album] = r.code === 0 ? r.stdout.trim().split("\n") : [];
+      const next = state === "playing" || state === "paused" ? { playing: state === "playing", artist, track, album, volume: Number(volume) } : null;
       if (JSON.stringify(next) !== JSON.stringify(this.spotify)) {
         this.spotify = next;
         cx.notify();
@@ -106,7 +107,7 @@ export default class MyStatus extends View {
       .child(h_flex().id("spotify-info").gap(6).items_center().max_w(320).text_color(s.playing ? t.muted : t.dim)
         .on_click(() => exec("open", ["-a", "Spotify"]))
         .child(svg("mods/my-status/music.svg").size(13))
-        .child(div().truncate().child(`${s.artist} — ${s.track}`)))
+        .child(div().truncate().child(s.artist ? `${s.artist} — ${s.track}` : [s.track, s.album].filter(Boolean).join(" — "))))
       .child(h_flex().gap(2).items_center()
         .child(button("spotify-prev", "skip-back", "previous track"))
         .child(button("spotify-toggle", s.playing ? "pause" : "play", "playpause"))
