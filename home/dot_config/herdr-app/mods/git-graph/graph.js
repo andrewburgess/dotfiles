@@ -3,7 +3,7 @@
 // a pane. Labels take double-clicks (checkout) and right-clicks (menus).
 import { div, svg, PathBuilder } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, v_virtual_list } from "gpui-base";
-import { spaces, panes, focused, layout, exec, watchFolder, readTextFile, theme, settings, props, shared, setShared, openOverlay, home, notify, knownAgents, updates } from "herdr";
+import { spaces, panes, focused, layout, window as appWindow, exec, watchFolder, readTextFile, theme, settings, props, shared, setShared, openOverlay, home, notify, knownAgents, updates } from "herdr";
 import { layoutLanes } from "./lanes.js";
 import { READ, STATUS, UNCOMMITTED, LABEL, logArgs, parseLog, parseStatus, withUncommitted, labelsOf, hitLabel,
   menuFor, menuHeight, fileArgs, joinFiles, diffArgs, diffRows } from "./git.js";
@@ -23,6 +23,27 @@ function paneFrame(node) {
   }
   for (const child of children) { const frame = paneFrame(child); if (frame) return frame; }
   return null;
+}
+
+/**
+ * Whether a mod's layout block is on screen: the window is visible, and neither the block nor a
+ * parent is hidden or behind another child of a stack. A layout without the block counts as shown.
+ * Copied in mods/space-pr/detect.js and other panels: mods can't import across folders.
+ * @param mod The mod's folder name
+ */
+function blockShown(mod) {
+  if (appWindow()?.visible === false) return false;
+  const walk = (node) => {
+    if (node?.content?.mod === mod) return [node];
+    for (const child of node?.children ?? []) {
+      const path = walk(child);
+      if (path) return [node, ...path];
+    }
+    return null;
+  };
+  const path = walk(layout());
+  const shown = (stack) => { const kids = (stack.children ?? []).filter((c) => !c.hidden); return kids.find((c) => c.id === stack.active) ?? kids[0]; };
+  return !path || path.every((n, i) => !n.hidden && (n.type !== "stack" || shown(n) === path[i + 1]));
 }
 
 function location(folder) {
@@ -173,8 +194,16 @@ export class Graph {
     cx.timer.after(1500, (cx) => this.warm(cx));
     // Remote spaces can't be watched: poll them gently. New folders get read ahead.
     // The Manygit list re-reads too: edits in a working tree don't touch .git.
-    cx.timer.every(15000, (cx) => { if (!this.watching || this.state === "workspace") this.refresh(cx, true, true); this.warm(cx); });
+    // Off screen, the work waits: `stale` makes render read again once the graph shows.
+    cx.timer.every(15000, (cx) => {
+      if (!this.shown()) { this.stale = true; return; }
+      if (!this.watching || this.state === "workspace") this.refresh(cx, true, true);
+      this.warm(cx);
+    });
   }
+
+  /** Whether the graph is on screen; a pane copy (`props.folder`) always counts. */
+  shown() { return Boolean(this.folder) || blockShown("git-graph"); }
 
   key() { return JSON.stringify(location(this.folder)); }
 
@@ -402,8 +431,11 @@ export class Graph {
           // Windows reports backslashes; the ref checks read slashes.
           const paths = (await watchFolder(dir)).map((p) => p.replace(/\\/g, "/"));
           if (token !== this.watchToken) return;
-          if (paths.some((p) => (gitDir || inGitDir(p)) && isRefChange(p))) this.refresh(cx, true);
-          else if (paths.some((p) => !gitDir && !inGitDir(p))) this.statusSoon(cx);
+          const refs = paths.some((p) => (gitDir || inGitDir(p)) && isRefChange(p));
+          const edits = !refs && paths.some((p) => !gitDir && !inGitDir(p));
+          if ((refs || edits) && !this.shown()) this.stale = true;
+          else if (refs) this.refresh(cx, true);
+          else if (edits) this.statusSoon(cx);
         }
       } catch { if (token === this.watchToken) this.watching = null; }
     });
@@ -909,7 +941,7 @@ export class Graph {
   }
 
   render(cx) {
-    if (this.key() !== this.context) this.refresh(cx);
+    if (this.key() !== this.context || (this.stale && this.shown())) { this.stale = false; this.refresh(cx); }
     const changed = shared("git-graph.changed");
     const savedCols = shared("git-graph.columns"), seen = JSON.stringify(savedCols ?? null);
     if (!this.drag && seen !== this.seenCols) { this.seenCols = seen; this.cols = withDefaults(savedCols); }

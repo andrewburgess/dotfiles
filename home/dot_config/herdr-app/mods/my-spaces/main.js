@@ -49,6 +49,9 @@ const FALLBACK = 60000;
 // run out of the app's open files (256 when started from the Dock on macOS) or
 // past a machine core's 16 running execs, and those spaces wait for FALLBACK.
 const AT_ONCE = 6;
+// Git's own churn under a repo's .git that moves no branch or count. Git LFS writes lfs/tmp
+// whenever another panel's `git status` runs its filter, so reacting to it would loop.
+const CHURN = /^\/?(objects|logs|lfs)(\/|$)/;
 
 // Both runs, finished: a place isn't done while one of its runs still holds a slot.
 async function both(a, b) {
@@ -166,7 +169,7 @@ export default class Spaces extends View {
     this.refreshMachines(cx);
     cx.timer.every(15000, cx => this.refreshMachines(cx));
     // Refresh only when the refs could have changed (see `due`).
-    cx.timer.every(250, (cx) => this.checkNew(cx));
+    cx.timer.every(1000, (cx) => this.checkNew(cx));
   }
 
   checkNew(cx) {
@@ -347,12 +350,12 @@ export default class Spaces extends View {
       let current = pending;
       try {
         for (;;) {
-          await current;
+          const paths = await current;
           if (this.watching.get(repo) !== current) return;
           const mine = JSON.stringify([null, repo]);
           const keys = Object.keys(this.git).filter((k) => this.git[k]?.repo === mine);
           if (!keys.length) break;
-          this.refreshGit(keys, cx);
+          if (paths.some((p) => !CHURN.test(p.replace(/\\/g, "/").slice(repo.length)))) this.refreshGit(keys, cx);
           current = watchFolder(repo);
           this.watching.set(repo, current);
         }

@@ -1,11 +1,13 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings, exec } from "herdr";
-import { location, overall, readyToMerge, onMainBranch } from "./pr-detect.js";
+import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings } from "herdr";
+import { location, overall, readyToMerge, lookupPr } from "./pr-detect.js";
 import { openItem, parseItemUrl, TABS as ITEM_TABS } from "./open-item.js";
 
 const PR_WATCH_MS = 2000;
 const PR_REFRESH_MS = 60 * 1000;
+/** A lookup the PR panel made this recently stands in for the tab bar's own. */
+const PR_REUSE_MS = PR_REFRESH_MS - PR_WATCH_MS;
 
 /** Side panels that aren't tied to a space; their toggles live in the status bar (`mods/my-status`). */
 const GLOBAL_PANELS = ["issues", "tasks", "notes", "appsignal"];
@@ -48,7 +50,7 @@ export default class Tabs extends View {
       const loc = location();
       if (loc?.key !== this.prKey) { this.prKey = loc?.key ?? null; this.fetchPr(loc, cx); }
     });
-    cx.timer.every(PR_REFRESH_MS, (cx) => this.fetchPr(location(), cx));
+    cx.timer.every(PR_REFRESH_MS, (cx) => { if (window()?.visible !== false) this.fetchPr(location(), cx); });
   }
 
   // One tab per wheel notch. A touchpad or smooth-scrolling mouse sends many
@@ -79,11 +81,11 @@ export default class Tabs extends View {
     if (!loc) return cx.notify();
     cx.spawn(async (cx) => {
       try {
-        if (await onMainBranch(loc)) {
+        const r = await lookupPr(loc, PR_REUSE_MS);
+        if (r.main) {
           this.prs.set(loc.key, null);
           return cx.notify();
         }
-        const r = await exec("gh", ["pr", "view", "--json", "number,url,state,isDraft,reviewDecision,mergeStateStatus,statusCheckRollup"], { cwd: loc.cwd, on: loc.on });
         const pr = r.code === 0 ? JSON.parse(r.stdout) : null;
         this.prs.set(loc.key, pr && { number: pr.number, item: parseItemUrl(pr.url), cwd: loc.cwd, on: loc.on, state: pr.state, checks: overall(pr.statusCheckRollup), ready: readyToMerge(pr) });
       } catch {

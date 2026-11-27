@@ -3,7 +3,7 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextView } from "gpui-base";
-import { exec, props, theme, notify, watchFolder } from "herdr";
+import { exec, props, theme, notify, watchFolder, window } from "herdr";
 
 const RC = ["rc.verbose:nothing", "rc.confirmation:off", "rc.hooks:off", "rc.gc:0"];
 const FALLBACK_REFRESH_MS = 5 * 60 * 1000;
@@ -111,7 +111,7 @@ export default class Taskwarrior extends View {
     this.refresh(cx);
     this.watch(cx);
     cx.timer.every(FALLBACK_REFRESH_MS, (cx) => this.refresh(cx));
-    cx.timer.every(CLOCK_MS, (cx) => cx.notify());
+    cx.timer.every(CLOCK_MS, (cx) => { if (window()?.visible !== false) cx.notify(); });
   }
 
   /**

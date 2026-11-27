@@ -6,20 +6,17 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, TextView, InputState, Input } from "gpui-base";
 import { exec, theme, notify } from "herdr";
-import { location, check, latest, overall, readyToMerge, onMainBranch } from "./detect.js";
+import { location, check, latest, overall, readyToMerge, lookupPr, blockShown } from "./detect.js";
 import { openItem, parseItemUrl } from "./open-item.js";
 
-const FIELDS = [
-  "number", "title", "url", "state", "isDraft", "author", "baseRefName", "headRefName",
-  "headRefOid", "isCrossRepository", "reviewDecision", "mergeStateStatus", "statusCheckRollup", "latestReviews", "reviewRequests",
-  "additions", "deletions", "changedFiles", "labels", "updatedAt", "body",
-].join(",");
 const LIST_FIELDS = [
   "number", "title", "url", "isDraft", "author", "baseRefName", "headRefName",
   "headRefOid", "isCrossRepository", "reviewDecision", "statusCheckRollup", "updatedAt",
 ].join(",");
 const WATCH_MS = 2000;
 const REFRESH_MS = 60 * 1000;
+/** A lookup the tab bar made this recently stands in for the panel's own periodic one. */
+const REUSE_MS = REFRESH_MS - WATCH_MS;
 
 const MERGE_STATE = {
   CLEAN: ["Ready to merge", "success"],
@@ -61,30 +58,37 @@ export default class SpacePr extends View {
     this.input.on("change", (_e, cx) => { this.filter = this.input.value(); cx.notify(); });
     this.watch(cx);
     cx.timer.every(WATCH_MS, (cx) => this.watch(cx));
-    cx.timer.every(REFRESH_MS, (cx) => this.refresh(cx));
   }
 
+  /** Follows the active space and keeps its entry fresh, only while the panel is on screen. */
   watch(cx) {
+    if (!blockShown("space-pr")) return;
     const loc = location();
-    if (loc?.key === this.loc?.key) return;
-    this.loc = loc;
-    this.showPassed = false;
-    this.refresh(cx);
+    if (loc?.key !== this.loc?.key) {
+      this.loc = loc;
+      this.showPassed = false;
+      return this.refresh(cx, REUSE_MS);
+    }
+    if (loc && !this.loading && Date.now() - (this.cache.get(loc.key)?.at ?? 0) >= REFRESH_MS) this.refresh(cx, REUSE_MS);
   }
 
-  async fetchSpace(loc) {
-    if (await onMainBranch(loc)) {
-      const r = await exec("gh", ["pr", "list", "--state", "open", "--limit", "100", "--json", LIST_FIELDS], { cwd: loc.cwd, on: loc.on });
-      if (r.code === 0) return { list: JSON.parse(r.stdout) };
-      return { error: r.stderr.trim() || `gh exited ${r.code}` };
+  async fetchSpace(loc, maxAge) {
+    const r = await lookupPr(loc, maxAge);
+    if (r.main) {
+      const list = await exec("gh", ["pr", "list", "--state", "open", "--limit", "100", "--json", LIST_FIELDS], { cwd: loc.cwd, on: loc.on });
+      if (list.code === 0) return { list: JSON.parse(list.stdout) };
+      return { error: list.stderr.trim() || `gh exited ${list.code}` };
     }
-    const r = await exec("gh", ["pr", "view", "--json", FIELDS], { cwd: loc.cwd, on: loc.on });
     if (r.code === 0) return { pr: JSON.parse(r.stdout) };
     if (/no (pull requests|open pull requests) found|not a git repository|no git remotes/i.test(r.stderr)) return { none: r.stderr.trim() };
     return { error: r.stderr.trim() || `gh exited ${r.code}` };
   }
 
-  refresh(cx) {
+  /**
+   * Loads the active space's PR or PR list.
+   * @param maxAge Reuse a shared PR lookup this recent, in ms; 0 (the refresh button) asks GitHub again
+   */
+  refresh(cx, maxAge = 0) {
     const loc = this.loc;
     if (!loc || this.loading) return cx.notify();
     this.loading = true;
@@ -92,7 +96,7 @@ export default class SpacePr extends View {
     cx.spawn(async (cx) => {
       let entry;
       try {
-        entry = await this.fetchSpace(loc);
+        entry = await this.fetchSpace(loc, maxAge);
       } catch (e) {
         entry = { error: String(e?.message ?? e) };
       }
@@ -100,7 +104,7 @@ export default class SpacePr extends View {
       this.cache.set(loc.key, entry);
       this.loading = false;
       cx.notify();
-      if (this.loc && !this.cache.get(this.loc.key)) this.refresh(cx);
+      if (this.loc && !this.cache.get(this.loc.key)) this.refresh(cx, REUSE_MS);
     });
   }
 

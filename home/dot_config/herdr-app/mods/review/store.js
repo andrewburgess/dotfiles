@@ -1,6 +1,6 @@
 // State every copy of the mod shares (the panel, each space's diff tab, the send dialog),
 // and the git reads they both need.
-import { spaces, panes, focused, exec, shared, setShared, settings } from "herdr";
+import { spaces, panes, focused, exec, shared, setShared, settings, layout, window } from "herdr";
 
 /** This mod's folder name, for overlays, tabs and icons. */
 export const MOD = "review";
@@ -77,6 +77,29 @@ export const repoKey = (on, root) => root ? `${on ?? ""}:${root}` : null;
 
 /** Live tab ids in every space. */
 export const liveTabs = () => new Set(spaces().flatMap((s) => s.tabs.map((t) => t.id)));
+
+const pathTo = (node, mod) => {
+  if (node?.content?.mod === mod) return [node];
+  for (const child of node?.children ?? []) {
+    const path = pathTo(child, mod);
+    if (path) return [node, ...path];
+  }
+  return null;
+};
+
+/**
+ * Whether the panel's results can be seen: the window is on screen and either the panel's layout
+ * block is shown (not hidden, and the active child of every stack above it) or a diff tab in the
+ * shown space reads them. A layout without the block counts as shown.
+ */
+export function panelWanted() {
+  if (window()?.visible === false) return false;
+  const path = pathTo(layout(), MOD);
+  const front = (stack) => { const kids = (stack.children ?? []).filter((c) => !c.hidden); return kids.find((c) => c.id === stack.active) ?? kids[0]; };
+  if (!path || path.every((n, i) => !n.hidden && (n.type !== "stack" || front(n) === path[i + 1]))) return true;
+  const space = spaces().find((s) => s.active)?.id, live = liveTabs();
+  return Object.entries(shared(TABS) ?? {}).some(([id, tab]) => tab.space === space && live.has(id));
+}
 
 /**
  * The folder and machine the panel shows. With a diff tab focused, the checkout it is

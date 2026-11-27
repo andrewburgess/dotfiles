@@ -1,6 +1,6 @@
 // Copy of mods/space-pr/detect.js: mods can't import from another mod's folder, so keep the two in step.
 
-import { spaces, panes, focused, exec } from "herdr";
+import { spaces, panes, focused, exec, layout, window } from "herdr";
 
 /**
  * Branch names treated as a repo's main line even when origin/HEAD says otherwise. A PR
@@ -21,6 +21,61 @@ export async function onMainBranch(loc) {
   if (MAIN_BRANCHES.has(branch)) return true;
   const r = await exec("git", ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], opts);
   return r.code === 0 && r.stdout.trim().replace(/^origin\//, "") === branch;
+}
+
+/** Everything the PR panel and the tab bar read from `gh pr view`; they share one lookup. */
+export const PR_FIELDS = [
+  "number", "title", "url", "state", "isDraft", "author", "baseRefName", "headRefName",
+  "headRefOid", "isCrossRepository", "reviewDecision", "mergeStateStatus", "statusCheckRollup", "latestReviews", "reviewRequests",
+  "additions", "deletions", "changedFiles", "labels", "updatedAt", "body",
+].join(",");
+
+// Both mods' copies of this file run in one VM, so the cache under this symbol is shared.
+const lookups = globalThis[Symbol.for("herdr.prLookup.v1")] ??= new Map();
+const FORGET_MS = 10 * 60 * 1000;
+
+/**
+ * The pull request for a location's branch, asked once for the tab bar and the PR panel together.
+ * @param loc A `location()` result
+ * @param maxAge Reuse a lookup that is still running or started less than this many ms ago; 0 asks again
+ * @returns `{ main: true }` on the repo's main line, else the `gh pr view --json PR_FIELDS` exec result
+ */
+export function lookupPr(loc, maxAge) {
+  const now = Date.now();
+  for (const [key, e] of lookups) if (!e.pending && now - e.at > FORGET_MS) lookups.delete(key);
+  const hit = lookups.get(loc.key);
+  if (hit && (hit.pending || now - hit.at < maxAge)) return hit.promise;
+  const entry = { at: now, pending: true };
+  entry.promise = (async () => {
+    if (await onMainBranch(loc)) return { main: true };
+    return exec("gh", ["pr", "view", "--json", PR_FIELDS], { cwd: loc.cwd, on: loc.on });
+  })();
+  entry.promise.then(
+    () => { entry.pending = false; entry.at = Date.now(); },
+    () => { if (lookups.get(loc.key) === entry) lookups.delete(loc.key); },
+  );
+  lookups.set(loc.key, entry);
+  return entry.promise;
+}
+
+/**
+ * Whether a mod's layout block is on screen: the window is visible, and neither the block nor a
+ * parent is hidden or behind another child of a stack. A layout without the block counts as shown.
+ * @param mod The mod's folder name
+ */
+export function blockShown(mod) {
+  if (window()?.visible === false) return false;
+  const walk = (node) => {
+    if (node?.content?.mod === mod) return [node];
+    for (const child of node?.children ?? []) {
+      const path = walk(child);
+      if (path) return [node, ...path];
+    }
+    return null;
+  };
+  const path = walk(layout());
+  const shown = (stack) => { const kids = (stack.children ?? []).filter((c) => !c.hidden); return kids.find((c) => c.id === stack.active) ?? kids[0]; };
+  return !path || path.every((n, i) => !n.hidden && (n.type !== "stack" || shown(n) === path[i + 1]));
 }
 
 /**

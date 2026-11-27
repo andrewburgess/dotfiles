@@ -3,7 +3,7 @@
 
 import { View, div, svg, PathBuilder, Background } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, TextView } from "gpui-base";
-import { exec, theme, settings, notify, shared, setShared, readTextFile, home, run, spaces } from "herdr";
+import { exec, theme, settings, notify, shared, setShared, readTextFile, home, run, spaces, layout, window as appWindow } from "herdr";
 
 const CLI = "appsignal-cli";
 const DEFAULT_APP = { id: "6386678fd2a5e4772f8e68a1", name: "Hugolith", environment: "production" };
@@ -14,6 +14,27 @@ const CLOCK_MS = 60 * 1000;
 const LIMIT = 50;
 const SAMPLES = 5;
 const AUTH_HINT = "AppSignal login expired or missing: run `appsignal-cli auth login` in a terminal, then Refresh.";
+
+/**
+ * Whether a mod's layout block is on screen: the window is visible, and neither the block nor a
+ * parent is hidden or behind another child of a stack. A layout without the block counts as shown.
+ * Copied in mods/space-pr/detect.js and other panels: mods can't import across folders.
+ * @param mod The mod's folder name
+ */
+function blockShown(mod) {
+  if (appWindow()?.visible === false) return false;
+  const walk = (node) => {
+    if (node?.content?.mod === mod) return [node];
+    for (const child of node?.children ?? []) {
+      const path = walk(child);
+      if (path) return [node, ...path];
+    }
+    return null;
+  };
+  const path = walk(layout());
+  const shown = (stack) => { const kids = (stack.children ?? []).filter((c) => !c.hidden); return kids.find((c) => c.id === stack.active) ?? kids[0]; };
+  return !path || path.every((n, i) => !n.hidden && (n.type !== "stack" || shown(n) === path[i + 1]));
+}
 const AUTH_RE = /auth|log ?in|unauthori[sz]ed|unauthenticated|token|credential|\b401\b|\b403\b/i;
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const DASH_KEY = "appsignal.dashboards";
@@ -782,13 +803,20 @@ export default class AppSignal extends View {
       } catch {}
     });
     this.refresh(cx);
-    cx.timer.every(REFRESH_MS, (cx) => this.refresh(cx));
-    cx.timer.every(CLOCK_MS, (cx) => cx.notify());
+    // Incidents load even while hidden: their toasts are how firing alerts reach the person.
+    cx.timer.every(REFRESH_MS, (cx) => this.refresh(cx, !blockShown("appsignal")));
+    cx.timer.every(CLOCK_MS, (cx) => { if (blockShown("appsignal")) cx.notify(); });
   }
 
-  /** Reloads both incident lists for the current app. Results for an app no longer shown are dropped. */
-  refresh(cx) {
-    if (this.tab === "charts" || !this.dashboards) this.refreshCharts(cx);
+  /**
+   * Reloads both incident lists for the current app. Results for an app no longer shown are dropped.
+   * @param hidden The panel is off screen: charts wait until it shows again (see `render`)
+   */
+  refresh(cx, hidden = false) {
+    if (this.tab === "charts" || !this.dashboards) {
+      if (hidden) this.chartsStale = true;
+      else this.refreshCharts(cx);
+    }
     if (this.loading === this.gen) return;
     const gen = this.gen, app = this.app;
     // A write forces a reload while an older one may still be running; only the newest may land.
@@ -1781,7 +1809,11 @@ export default class AppSignal extends View {
 
   // #endregion
 
-  render(_cx) {
+  render(cx) {
+    if (this.chartsStale && blockShown("appsignal")) {
+      this.chartsStale = false;
+      cx.timer.after(1, (cx) => this.refreshCharts(cx));
+    }
     const t = theme();
     return this.detail ? this.renderDetail(t) : this.renderList(t);
   }

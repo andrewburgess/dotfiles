@@ -10,6 +10,11 @@ import { FileViewer } from "./viewer.js";
 
 // The panels share data in one VM, but their host tasks belong to separate copies.
 const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
+/**
+ * Git's own churn that changes neither the tree nor its status marks. Git LFS writes `.git/lfs/tmp`
+ * whenever `git status` runs its filter, so reacting to it would loop.
+ */
+const GIT_INTERNALS = /(^|\/)\.git\/(objects|logs|lfs)(\/|$)/;
 
 async function repoStatus(root, on, { after, visiting, urgent, allowInactive }, cx, current) {
   const repo = JSON.stringify([on, root]), now = Date.now();
@@ -118,7 +123,7 @@ export default class Files extends View {
         while (this.context === context && context.watch === watch) {
           watch.pending = watchFolder(root);
           const paths = await watch.pending;
-          if (paths.length && context.watch === watch && this.current(context)) {
+          if (paths.some(p => !GIT_INTERNALS.test(p.replace(/\\/g, "/"))) && context.watch === watch && this.current(context)) {
             context.dirtyAt = Date.now() + 1;
             this.refreshIfDue(cx);
           }

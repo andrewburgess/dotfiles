@@ -3,8 +3,10 @@ import { h_flex } from "gpui-base";
 import { spaces, agents, theme, run, window, keys, exec, props, settings, shared, openOverlay, closeOverlay, layout } from "herdr";
 import { VolumePopup, VOLUME_POPUP, VOLUME_HOVER_KEY, VOLUME_OPEN_KEY, VOLUME_CLOSE_DELAY_MS, volumeIcon } from "./volume.js";
 
-/** How often the Spotify segment re-reads the player, in ms. */
+/** How often the Spotify segment re-reads the player while it plays, in ms. */
 const SPOTIFY_POLL_MS = 3000;
+/** How often it re-reads while paused or closed; each read launches `osascript`. */
+const SPOTIFY_IDLE_MS = 15000;
 
 // The `is running` guard keeps polling from launching Spotify when it's closed.
 // Podcast episodes have an empty artist; their show name comes back as the album.
@@ -56,11 +58,16 @@ export default class MyStatus extends View {
       return;
     }
     this.spotify = null;
-    cx.timer.every(SPOTIFY_POLL_MS, (cx) => this.refreshSpotify(cx));
+    this.spotifyAt = 0;
+    cx.timer.every(SPOTIFY_POLL_MS, (cx) => {
+      if (window()?.visible === false) return;
+      if (this.spotify?.playing || Date.now() - this.spotifyAt >= SPOTIFY_IDLE_MS) this.refreshSpotify(cx);
+    });
     this.refreshSpotify(cx);
   }
 
   refreshSpotify(cx) {
+    this.spotifyAt = Date.now();
     cx.spawn(async (cx) => {
       const r = await exec("osascript", ["-e", SPOTIFY_READ]);
       const [state, artist, track, volume, album] = r.code === 0 ? r.stdout.trim().split("\n") : [];

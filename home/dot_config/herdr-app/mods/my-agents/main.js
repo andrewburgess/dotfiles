@@ -109,7 +109,7 @@ export default class Agents extends View {
     // placeKey -> { repo, linked } from git, null when not a repo; absent until looked up.
     this.repos = {};
     this.asking = new Set();
-    cx.timer.every(30000, (cx) => cx.notify());
+    cx.timer.every(30000, (cx) => { if (window()?.visible !== false) cx.notify(); });
   }
 
   // Asks git which repo a place belongs to and whether it is a linked worktree.

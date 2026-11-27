@@ -5,12 +5,14 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { exec, props, theme, home } from "herdr";
+import { exec, props, theme, home, layout, window } from "herdr";
 import { openItem } from "./open-item.js";
 
 const DEFAULT_UNTIL = "On Dev";
 const ZENHUB_API = "https://api.zenhub.com/public/graphql";
 const REFRESH_MS = 5 * 60 * 1000;
+/** How soon a panel shown again after REFRESH_MS catches up. */
+const CHECK_MS = 15 * 1000;
 const PAGE = 100;
 const MAX_PAGES = 20;
 
@@ -60,6 +62,27 @@ async function zenhubConfig() {
   return { token, workspace: workspace || null };
 }
 
+/**
+ * Whether a mod's layout block is on screen: the window is visible, and neither the block nor a
+ * parent is hidden or behind another child of a stack. A layout without the block counts as shown.
+ * Copied in mods/space-pr/detect.js and other panels: mods can't import across folders.
+ * @param mod The mod's folder name
+ */
+function blockShown(mod) {
+  if (window()?.visible === false) return false;
+  const walk = (node) => {
+    if (node?.content?.mod === mod) return [node];
+    for (const child of node?.children ?? []) {
+      const path = walk(child);
+      if (path) return [node, ...path];
+    }
+    return null;
+  };
+  const path = walk(layout());
+  const shown = (stack) => { const kids = (stack.children ?? []).filter((c) => !c.hidden); return kids.find((c) => c.id === stack.active) ?? kids[0]; };
+  return !path || path.every((n, i) => !n.hidden && (n.type !== "stack" || shown(n) === path[i + 1]));
+}
+
 async function gh(args) {
   const r = await exec("gh", args);
   if (r.code !== 0) throw new Error(r.stderr.trim() || `gh ${args[0]} failed`);
@@ -80,7 +103,9 @@ export default class ProductIssues extends View {
     this.input = InputState.new({ placeholder: "Filter by title, #number, label, or assignee…" });
     this.input.on("change", (_e, cx) => { this.filter = this.input.value(); cx.notify(); });
     this.refresh(cx);
-    cx.timer.every(REFRESH_MS, (cx) => this.refresh(cx));
+    cx.timer.every(CHECK_MS, (cx) => {
+      if (Date.now() - this.triedAt >= REFRESH_MS && blockShown("product-issues")) this.refresh(cx);
+    });
   }
 
   async graphql(query, variables) {
@@ -125,6 +150,7 @@ export default class ProductIssues extends View {
   refresh(cx) {
     if (this.loading) return;
     this.loading = true;
+    this.triedAt = Date.now();
     cx.notify();
     cx.spawn(async (cx) => {
       try {

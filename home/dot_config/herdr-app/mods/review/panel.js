@@ -4,7 +4,7 @@ import { div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { spaces, agents, exec, readTextFile, watchFolder, theme, settings, shared, setShared, nextCommand, run } from "herdr";
 import {
-  MOD, MODES, BASES, COMMITS, OLD_REVIEWED, PREFS, SESSIONS, TABS, OPEN, CURRENT, prefs, setPref, git, location, liveTabs, repoKey,
+  MOD, MODES, BASES, COMMITS, OLD_REVIEWED, PREFS, SESSIONS, TABS, OPEN, CURRENT, prefs, setPref, git, location, liveTabs, panelWanted, repoKey,
   generatedPaths, signatures, treeBlobs, ABSENT, reviewState, reviewStates, setReviewed, setReviewedMany, draftsOf, setDrafts, historyOf, settlePending, pendingSent,
   ago, remoteKey, remoteOf, fetchRemote, setRemote, shownThreads, threadStatus, threadSpan, reviewWord,
 } from "./store.js";
@@ -16,6 +16,15 @@ import { fileTarget, openFileMenu } from "./file-actions.js";
 const BASE_CANDIDATES = ["origin/dev", "origin/develop", "origin/main", "origin/master", "origin/staging", "dev", "develop", "main", "master"];
 // INDENT is a folder row's checkbox plus its gap (16 + 6), so a child's checkbox sits under its folder's icon.
 const ROW_H = 30, INDENT = 22, NONE = "#00000000";
+/** Wait after the first file event so a burst (an agent's edits, a build) reloads once. */
+const SETTLE_MS = 1500;
+/** Fallback for changes no watch reports: remote machines, missed events. */
+const POLL_MS = 60000;
+/**
+ * Churn here never changes the list by itself; refs and the index move alongside it. Git LFS
+ * writes `.git/lfs/tmp` whenever `hash-object` runs its filter, so reacting to it would loop.
+ */
+const IGNORED = /(^|\/)(node_modules|\.git\/(objects|logs|lfs))(\/|$)/;
 const countLines = (text) => text ? text.split("\n").length - Number(text.endsWith("\n")) : 0;
 
 function parseNumstat(stdout, stats = {}) {
@@ -98,8 +107,9 @@ export class Panel {
     for (const old of ["changes.fullTabs", "changes.fullOpen", OLD_REVIEWED]) if (shared(old) != null) setShared(old, null);
     const stored = shared(PREFS)?.mode;
     if (stored === "worktree" || stored === "turn") setPref("mode", "base");
+    this.dirtyAt = 0; this.refreshedAt = 0;
     this.refresh(cx);
-    cx.timer.every(10000, (cx) => this.refresh(cx));
+    cx.timer.every(1000, (cx) => this.tick(cx));
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
@@ -190,15 +200,23 @@ export class Panel {
     cx.spawn(async (cx) => {
       try {
         while (this.watched === root) {
-          await watchFolder(root);
-          if (this.watched === root) this.refresh(cx);
+          const paths = await watchFolder(root);
+          if (this.watched === root && paths.some((p) => !IGNORED.test(p.replace(/\\/g, "/")))) this.dirtyAt ||= Date.now();
         }
       } catch { this.watched = null; }
     });
   }
 
+  /** Reloads once file events settle or the fallback is due, only while someone can see the result. */
+  tick(cx) {
+    if (!panelWanted()) return;
+    const now = Date.now();
+    if ((this.dirtyAt && now - this.dirtyAt >= SETTLE_MS) || now - this.refreshedAt >= POLL_MS) this.refresh(cx);
+  }
+
   refresh(cx) {
     if (this.loading || this.busy) { if (this.loading) this.again = true; return; }
+    this.dirtyAt = 0; this.refreshedAt = Date.now();
     const { cwd, on, space } = location(), context = this.key(), place = JSON.stringify({ cwd, on });
     if (context !== this.context) {
       if (place !== this.place) { this.message = ""; this.input.set_value(""); this.watched = null; this.picking = false; }
