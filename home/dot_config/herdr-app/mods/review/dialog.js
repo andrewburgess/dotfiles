@@ -1,19 +1,22 @@
 // Adapted from herdr-reviewer by Vytas Gavelis, MIT License (LICENSE-herdr-reviewer).
 // The send dialog: this mod opened as a dialog overlay with props
-// { dialog: true, title, context, sent, agent, remote }. The note and context go to the
-// chosen agent as one message with `hc send`, only while that agent is idle. PR comments
-// (`remote`) are added only when the person opts in.
+// { dialog: true, title, context, sent, agent, repo, remote }. The note and context go to the
+// chosen agent, in any space, as one message with `hc send`, only while that agent is idle; or
+// start Claude in the shown space. PR comments (`remote`) are added only when the person opts in.
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, Popover } from "gpui-base";
-import { agents, focused, hc, run, notify, props, closeOverlay, theme, settings, setShared } from "herdr";
+import { agents, spaces, focused, hc, run, notify, props, closeOverlay, theme, settings, setShared } from "herdr";
+import { pickAgent, rememberTarget } from "./ask.js";
 
 const busy = (a) => a?.status === "working" || a?.status === "blocked";
+/** The picker choice that starts Claude in the shown space. */
+const START = "start";
 
 export class Dialog {
   init(_props, cx) {
     const p = props() ?? {};
     this.context = String(p.context ?? ""); this.title = p.title ?? "";
-    this.note = ""; this.pick = p.agent ?? null; this.error = null; this.sending = false; this.choosing = false; this.copied = false;
+    this.note = ""; this.pick = p.agent ?? START; this.explicit = false; this.error = null; this.sending = false; this.choosing = false; this.copied = false;
     this.remote = p.remote?.items?.length ? p.remote : null; this.withRemote = false; this.remoteOpen = false;
     this.picked = new Set((this.remote?.items ?? []).filter((i) => i.on).map((i) => i.id));
     const short = Boolean(this.context) && !p.general;
@@ -28,15 +31,24 @@ export class Dialog {
 
   close() { closeOverlay(props().overlay); }
 
-  candidates() {
-    const space = focused()?.space;
-    return agents().filter((a) => a.space === space);
+  /** Every agent, grouped by space: the shown space first, then the sidebar's order. */
+  groups() {
+    const here = focused()?.space, order = spaces().map((s) => s.id), list = agents(), out = new Map();
+    const rank = (id) => id === here ? -1 : order.indexOf(id);
+    for (const a of [...list].sort((a, b) => rank(a.space) - rank(b.space))) {
+      if (!out.has(a.space)) out.set(a.space, { space: a.space, name: a.space_name, here: a.space === here, agents: [] });
+      out.get(a.space).agents.push(a);
+    }
+    return [...out.values()];
   }
 
+  /** The chosen agent; null starts Claude. A chosen agent that is gone falls back to the shown space's. */
   target() {
-    const list = this.candidates();
-    return list.find((a) => a.address === this.pick) ?? list.find((a) => a.focused) ?? list.find((a) => a.status === "idle") ?? list[0] ?? null;
+    if (this.pick === START) return null;
+    return agents().find((a) => a.address === this.pick) ?? pickAgent();
   }
+
+  choose(pick, cx) { this.pick = pick; this.explicit = true; this.error = null; this.choosing = false; cx.notify(); }
 
   /** The picked PR comments as one block, or "" when the person hasn't opted in. */
   remoteText() {
@@ -93,16 +105,18 @@ export class Dialog {
         this.close();
         notify({ title: `Sent to ${this.name(agent)}`, body: this.title || this.note.trim().slice(0, 80), level: "success" });
         if (props()?.sent) setShared(props().sent, Date.now());
+        if (this.explicit) rememberTarget(props()?.repo, agent.address);
         run("pane.focus", { terminal: agent.address });
       } else { this.error = (r.stderr || r.stdout).trim().slice(0, 300) || "hc send failed"; cx.notify(); }
     });
   }
 
-  /** No agent in the space: start Claude in a new tab with the text as its first message. */
+  /** Starts Claude in a new tab of the shown space with the text as its first message. */
   start(cx) {
     const f = focused(), text = this.text();
     if (!f?.space) { this.error = "No space is shown"; cx.notify(); return; }
     this.close();
+    if (this.explicit) rememberTarget(props()?.repo, null);
     run("tab.new", { space: f.space, argv: ["claude"], task: text });
     if (props()?.sent) setShared(props().sent, Date.now());
     notify({ title: "Started Claude with your review", level: "success" });
@@ -111,17 +125,31 @@ export class Dialog {
   name(a) { return a.program?.name ?? a.app ?? a.address; }
 
   render(cx) {
-    const t = theme(), list = this.candidates(), agent = this.target(), blocked = busy(agent);
+    const t = theme(), groups = this.groups(), agent = this.target(), blocked = busy(agent), here = focused()?.space;
     const button = (id, text, primary, action, disabled) => h_flex().id(id).h(34).px(14).items_center().rounded(8).border_1()
       .border_color(primary ? t.solid : t.input).bg(primary ? t.solid : t.raised).text_color(primary ? t.solid_foreground : t.foreground).text_size(14).font_medium()
       .when(disabled, (e) => e.opacity(0.5)).when(!disabled, (e) => e.cursor_pointer().hover((s) => s.opacity(0.88)).on_click(action)).child(text);
     const full = this.full(), lines = full.split("\n"), shown = lines.slice(0, 600);
     const width = Math.max(...shown.map((l) => l.length)) * 7.8 + 24;
     const dot = (a) => div().size(8).rounded(4).bg(t[a.status] ?? t.unknown);
-    const agentBox = (a, opens) => h_flex().id("to-box").h(30).px(10).gap(8).items_center().rounded(7).border_1().border_color(this.choosing ? t.accent : t.input).bg(t.raised)
-      .when(opens, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)))
-      .child(dot(a)).child(div().text_size(14).child(`${this.name(a)} · ${a.tab_name}`)).child(div().text_size(12).text_color(t.dim).child(a.status))
-      .when(opens, (e) => e.child(svg("mods/review/chevron-down.svg").size(12).text_color(t.dim)));
+    const startLabel = "Start Claude in this space";
+    const agentBox = (a) => h_flex().id("to-box").h(30).px(10).gap(8).items_center().rounded(7).border_1().border_color(this.choosing ? t.accent : t.input).bg(t.raised)
+      .cursor_pointer().hover((s) => s.bg(t.hover))
+      .when(Boolean(a), (e) => e.child(dot(a)).child(div().text_size(14).child(`${this.name(a)} · ${a.tab_name}`))
+        .child(div().text_size(12).text_color(a.space === here ? t.dim : t.accent).child(a.space === here ? a.status : `${a.status} · ${a.space_name}`)))
+      .when(!a, (e) => e.child(div().text_size(14).child(startLabel)))
+      .child(svg("mods/review/chevron-down.svg").size(12).text_color(t.dim));
+    const check = (on) => on ? svg("mods/review/check.svg").size(12).text_color(t.accent) : div().w(12);
+    const option = (id, on, action, ...children) => h_flex().id(id).h(30).flex_none().px(8).gap(8).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
+      .on_click(action).children(children).child(check(on));
+    const menu = v_flex().id("to-list").mt(4).min_w(320).max_h(340).overflow_y_scrollbar().p(4).rounded(8).border_1().border_color(t.border).bg(t.popover).shadow_md()
+      .children(groups.flatMap((g) => [
+        div().h(24).flex_none().px(8).flex().items_center().text_size(12).text_color(t.dim).child(g.here ? `${g.name} · this space` : g.name),
+        ...g.agents.map((a) => option(`to-${a.address}`, a.address === agent?.address, (_e, cx) => this.choose(a.address, cx),
+          dot(a), div().flex_1().min_w(0).truncate().text_size(14).child(`${this.name(a)} · ${a.tab_name}`), div().text_size(12).text_color(t.dim).child(a.status))),
+      ]))
+      .child(div().h(1).flex_none().my(4).bg(t.border))
+      .child(option("to-start", !agent, (_e, cx) => this.choose(START, cx), div().w(8), div().flex_1().text_size(14).child(startLabel)));
     return v_flex().id("ask-agent").track_focus(this.handle)
       .on_key_down((e, cx) => {
         if (e.key === "escape") { this.close(); cx.stop_propagation(); }
@@ -132,21 +160,12 @@ export class Dialog {
         .child(div().text_size(16).font_semibold().child("Send to agent"))
         .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(t.dim).child(this.title))
         .child(div().text_size(12).text_color(t.dim).child("Esc")))
-      .child(!list.length
-        ? div().text_size(13).text_color(t.muted).child("No agent is running in this space. Send starts Claude in a new tab with this text.")
+      .child(!groups.length
+        ? div().text_size(13).text_color(t.muted).child("No agent is running. Send starts Claude in a new tab of this space with this text.")
         : h_flex().gap(8).items_center()
           .child(div().text_size(13).text_color(t.dim).child("To"))
-          .child(list.length > 1
-            ? Popover.new("to").open(this.choosing).on_open_change((open, cx) => { this.choosing = open; cx.notify(); })
-              .trigger(agentBox(agent, true))
-              .content(v_flex().mt(4).min_w(280).p(4).rounded(8).border_1().border_color(t.border).bg(t.popover).shadow_md().children(list.map((a) =>
-                h_flex().id(`to-${a.address}`).h(30).px(8).gap(8).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
-                  .on_click((_e, cx) => { this.pick = a.address; this.error = null; this.choosing = false; cx.notify(); })
-                  .child(dot(a))
-                  .child(div().flex_1().text_size(14).child(`${this.name(a)} · ${a.tab_name}`))
-                  .child(div().text_size(12).text_color(t.dim).child(a.status))
-                  .child(a.address === agent?.address ? svg("mods/review/check.svg").size(12).text_color(t.accent) : div().w(12)))))
-            : agentBox(agent, false)))
+          .child(Popover.new("to").open(this.choosing).on_open_change((open, cx) => { this.choosing = open; cx.notify(); })
+            .trigger(agentBox(agent)).content(menu)))
       .child(Textarea.new(this.input).w_full().px(10).py(8).rounded(9).border_1().border_color(t.input).bg(t.background).text_size(14).text_color(t.foreground))
       .when(Boolean(this.remote), (el) => el.child(this.remoteChooser(t)))
       .when(Boolean(full), (el) => el.child(v_flex().flex_1().min_h(100).gap(4)
@@ -165,7 +184,8 @@ export class Dialog {
       .when(Boolean(this.error), (el) => el.child(div().text_size(13).text_color(t.ansi1).whitespace_normal().child(this.error)))
       .child(h_flex().items_center().gap(8)
         .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(blocked ? t.blocked : t.dim)
-          .child(blocked ? `${this.name(agent)} is ${agent.status}; sending waits for idle` : agent ? `cmd-enter sends · goes to ${this.name(agent)} as one message` : "cmd-enter sends"))
+          .child(blocked ? `${this.name(agent)} is ${agent.status}; sending waits for idle`
+            : agent ? `cmd-enter sends · goes to ${this.name(agent)}${agent.space === here ? "" : ` in ${agent.space_name}`} as one message` : "cmd-enter sends · starts Claude in this space"))
         .child(button("ask-cancel", "Cancel", false, () => this.close()))
         .child(button("ask-send", this.sending ? "Sending…" : agent ? "Send" : "Start Claude", true, (_e, cx) => this.send(cx), this.sending || blocked)));
   }

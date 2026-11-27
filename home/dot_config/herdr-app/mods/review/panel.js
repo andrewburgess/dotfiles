@@ -2,10 +2,10 @@
 // counts and the review to send. A file's diff opens in the space's Review tab (diff.js).
 import { div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { spaces, panes, agents, focused, exec, readTextFile, watchFolder, theme, settings, shared, setShared, nextCommand, run } from "herdr";
+import { spaces, agents, exec, readTextFile, watchFolder, theme, settings, shared, setShared, nextCommand, run } from "herdr";
 import {
-  MOD, MODES, TURNS, BASES, SESSIONS, TABS, OPEN, CURRENT, HISTORY, prefs, setPref, git, location, liveTabs,
-  generatedPaths, signatures, reviewState, reviewStates, setReviewed, setReviewedMany, draftsOf, setDrafts, historyOf, settlePending, pendingSent,
+  MOD, MODES, BASES, COMMITS, OLD_REVIEWED, PREFS, SESSIONS, TABS, OPEN, CURRENT, prefs, setPref, git, location, liveTabs, repoKey,
+  generatedPaths, signatures, treeBlobs, ABSENT, reviewState, reviewStates, setReviewed, setReviewedMany, draftsOf, setDrafts, historyOf, settlePending, pendingSent,
   ago, remoteKey, remoteOf, fetchRemote, setRemote, shownThreads, threadStatus, threadSpan, reviewWord,
 } from "./store.js";
 import { submitReview } from "./ask.js";
@@ -17,24 +17,6 @@ const BASE_CANDIDATES = ["origin/dev", "origin/develop", "origin/main", "origin/
 // INDENT is a folder row's checkbox plus its gap (16 + 6), so a child's checkbox sits under its folder's icon.
 const ROW_H = 30, INDENT = 22, NONE = "#00000000";
 const countLines = (text) => text ? text.split("\n").length - Number(text.endsWith("\n")) : 0;
-
-// A throwaway index keeps the user's staging area untouched; copying the real one first
-// lets `add -A` reuse its stat cache. Includes untracked files, skips ignored ones.
-const SNAPSHOT = `idx="\${TMPDIR:-/tmp}/herdr-changes-$$.idx"
-cp "$(git rev-parse --git-path index)" "$idx" 2>/dev/null || rm -f "$idx"
-GIT_INDEX_FILE="$idx" git add -A >/dev/null 2>&1 && GIT_INDEX_FILE="$idx" git write-tree; rc=$?
-rm -f "$idx"; exit $rc`;
-
-/**
- * Records the whole working tree as a git tree object without touching refs or the index.
- * @returns {Promise<{ root: string, tree: string } | null>} null outside a repository or on failure
- */
-async function snapshot(cwd, on) {
-  const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on });
-  if (top.code !== 0) return null;
-  const root = top.stdout.trim(), r = await exec("sh", ["-c", SNAPSHOT], { cwd: root, on });
-  return r.code === 0 && r.stdout.trim() ? { root, tree: r.stdout.trim() } : null;
-}
 
 function parseNumstat(stdout, stats = {}) {
   for (const entry of stdout.split("\0")) {
@@ -100,7 +82,7 @@ function treeFiles(node) {
 
 export class Panel {
   init(_props, cx) {
-    this.files = []; this.message = ""; this.statuses = {}; this.detected = {}; this.branches = []; this.filter = "";
+    this.files = []; this.message = ""; this.detected = {}; this.branches = []; this.filter = "";
     this.lastAgent = {}; this.published = null; this.historyOpen = false; this.remoteOpen = false; this.handle = cx.focus_handle();
     this.input = InputState.new({ placeholder: "Commit message" });
     this.input.on("change", (_e, cx) => {
@@ -113,7 +95,9 @@ export class Panel {
     this.input.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
     this.search = InputState.new({ placeholder: "Filter branches" });
     this.search.on("change", (_e, cx) => { this.filter = this.search.value(); cx.notify(); });
-    for (const old of ["changes.fullTabs", "changes.fullOpen"]) if (shared(old) != null) setShared(old, null);
+    for (const old of ["changes.fullTabs", "changes.fullOpen", OLD_REVIEWED]) if (shared(old) != null) setShared(old, null);
+    const stored = shared(PREFS)?.mode;
+    if (stored === "worktree" || stored === "turn") setPref("mode", "base");
     this.refresh(cx);
     cx.timer.every(10000, (cx) => this.refresh(cx));
     cx.spawn(async (cx) => {
@@ -128,78 +112,13 @@ export class Panel {
     });
   }
 
-  get mode() { const m = prefs().mode; return MODES.some((x) => x.id === m) ? m : "worktree"; }
+  get mode() { return prefs().mode; }
 
   /** Everything the list depends on; a change discards in-flight results and reloads. */
   key() {
     const { cwd, on } = location();
-    return JSON.stringify({ cwd, on, mode: this.mode, base: this.mode === "base" ? shared(BASES) ?? null : null, turns: this.mode === "turn" ? shared(TURNS) ?? null : null });
+    return JSON.stringify({ cwd, on, mode: this.mode, base: shared(BASES) ?? null, commit: this.mode === "commit" ? shared(COMMITS) ?? null : null });
   }
-
-  // #region Turn tracking
-
-  /** Snapshots the tree when an agent starts working and again when it goes idle, so a turn's edits can be diffed later. */
-  track(cx) {
-    const busy = (s) => s === "working" || s === "blocked";
-    for (const agent of agents()) {
-      const was = this.statuses[agent.address], now = agent.status;
-      this.statuses[agent.address] = now;
-      if (was === undefined || was === now) continue;
-      if (busy(now) && !busy(was)) this.turnStart(agent, cx);
-      else if (!busy(now) && busy(was)) this.turnEnd(agent, cx);
-    }
-  }
-
-  agentPlace(agent) {
-    const cwd = panes().find((p) => p.pane === agent.pane)?.cwd;
-    const on = agent.address.includes("/") ? agent.address.split("/")[0] : spaces().find((s) => s.id === agent.space)?.machine ?? null;
-    return { cwd, on };
-  }
-
-  updateTurn(address, change) {
-    const turns = { ...(shared(TURNS) ?? {}) };
-    turns[address] = change({ ...(turns[address] ?? {}) });
-    const week = Date.now() - 7 * 86400000;
-    for (const [a, rec] of Object.entries(turns)) if ((rec.last?.endedAt ?? 0) < week && (rec.current?.startedAt ?? 0) < week) delete turns[a];
-    setShared(TURNS, turns);
-  }
-
-  turnStart(agent, cx) {
-    const { cwd, on } = this.agentPlace(agent), rec = (shared(TURNS) ?? {})[agent.address];
-    // Every copy of this mod sees the same transition; the first one claims it.
-    if (!cwd || (rec?.current && Date.now() - rec.current.startedAt < 5000)) return;
-    const startedAt = Date.now(), label = [agent.program?.name, agent.tab_name].filter(Boolean).join(" · ");
-    this.updateTurn(agent.address, (r) => ({ ...r, current: { startedAt, label, on } }));
-    cx.spawn(async () => {
-      const snap = await snapshot(cwd, on).catch(() => null);
-      this.updateTurn(agent.address, (r) => r.current?.startedAt !== startedAt ? r
-        : snap ? { ...r, current: { ...r.current, root: snap.root, start: snap.tree } } : { ...r, current: null });
-    });
-  }
-
-  turnEnd(agent, cx) {
-    const { cwd, on } = this.agentPlace(agent), current = (shared(TURNS) ?? {})[agent.address]?.current;
-    if (!cwd || !current?.start || current.ending) return;
-    this.updateTurn(agent.address, (r) => ({ ...r, current: { ...r.current, ending: true } }));
-    cx.spawn(async () => {
-      const snap = await snapshot(cwd, on).catch(() => null);
-      this.updateTurn(agent.address, (r) => {
-        const same = r.current?.startedAt === current.startedAt;
-        const last = snap ? { root: current.root, on, label: current.label, start: current.start, end: snap.tree, startedAt: current.startedAt, endedAt: Date.now() } : r.last;
-        return { ...r, last, current: same ? null : r.current };
-      });
-    });
-  }
-
-  /** The finished turn to show for this repo: the focused agent's if it has one here, else the latest. */
-  turnFor(root) {
-    const turns = shared(TURNS) ?? {}, mine = turns[focused()?.terminal ?? ""];
-    if (mine?.last?.root === root) return { turn: mine.last, running: Boolean(mine.current) };
-    const last = Object.values(turns).map((r) => r.last).filter((t) => t?.root === root).sort((a, b) => b.endedAt - a.endedAt)[0];
-    return { turn: last ?? null, running: Object.values(turns).some((r) => r.current?.root === root) };
-  }
-
-  // #endregion
 
   // #region Base branch
 
@@ -283,7 +202,7 @@ export class Panel {
     const { cwd, on, space } = location(), context = this.key(), place = JSON.stringify({ cwd, on });
     if (context !== this.context) {
       if (place !== this.place) { this.message = ""; this.input.set_value(""); this.watched = null; this.picking = false; }
-      this.context = context; this.place = place; this.root = null; this.files = []; this.info = null; this.scope = null;
+      this.context = context; this.place = place; this.root = null; this.files = []; this.info = null; this.scope = null; this.commits = []; this.commit = null; this.choosingCommit = false;
       this.error = null; this.note_ = null; this.limited = false;
     }
     if (!cwd) return;
@@ -295,16 +214,15 @@ export class Panel {
         if (top.code !== 0) { this.root = null; this.files = []; this.error = "Not a git repository"; return; }
         const root = top.stdout.trim(), g = (args) => git(root, on, args);
         const head = await g(["rev-parse", "--verify", "HEAD"]);
-        const found = this.mode === "worktree" ? await this.worktreeFiles(g, head.code === 0)
-          : this.mode === "base" ? await this.baseFiles(g, root, on, head.code === 0)
-          : await this.turnFiles(g, root);
+        const found = await this.loadFiles(g, root, on, head.code === 0);
         if (this.key() !== context) return;
-        const { diffArgs, info, empty, scope } = found, files = found.files.slice(0, 1000);
-        const [sigs, generated] = await Promise.all([
-          signatures(root, on, files, this.mode === "turn" ? diffArgs[1] : null).catch(() => ({})),
+        const { diffArgs, info, empty, scope } = found, files = found.files.slice(0, 1000), target = found.target ?? null;
+        const [sigs, bases, generated] = await Promise.all([
+          signatures(root, on, files, target).catch(() => ({})),
+          found.from ? treeBlobs(root, on, found.from, files.filter((f) => f.status !== "A").map((f) => f.path)).catch(() => ({})) : {},
           generatedPaths(root, on, files.map((f) => f.path)).catch(() => new Set()),
         ]);
-        for (const f of files) { f.sig = sigs[f.path] ?? null; f.generated = generated.has(f.path); }
+        for (const f of files) { f.sig = sigs[f.path] ?? null; f.base = bases[f.path] ?? ABSENT; f.generated = generated.has(f.path); }
         // Untracked files have no numstat; count their lines here.
         for (const f of files.filter((f) => f.fresh && !f.add && !f.generated).slice(0, 100)) {
           const text = await readTextFile(`${root}/${f.path}`, { on }).catch(() => null);
@@ -312,7 +230,8 @@ export class Panel {
         }
         if (this.key() !== context) return;
         this.root = root; this.on = on; this.space = space; this.hasHead = head.code === 0; this.head = this.hasHead ? head.stdout.trim() : null;
-        this.diffArgs = diffArgs; this.info = info; this.empty = empty; this.scope = scope;
+        this.diffArgs = diffArgs; this.info = info; this.empty = empty; this.scope = scope; this.target = target;
+        this.branch = found.branch ?? null; this.commits = found.commits ?? []; this.commit = found.commit ?? null;
         this.files = files; this.limited = found.files.length > 1000; this.error = null;
         this.watch(root, cx);
         this.publish();
@@ -325,62 +244,71 @@ export class Panel {
     });
   }
 
-  async worktreeFiles(g, hasHead) {
-    const status = await g(["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]);
-    if (status.code !== 0) throw new Error(status.stderr);
-    const stats = {};
-    const results = hasHead ? [await g(["diff", "HEAD", "--numstat", "-z", "--no-renames"])] : [await g(["diff", "--cached", "--numstat", "-z", "--no-renames"]), await g(["diff", "--numstat", "-z", "--no-renames"])];
-    for (const result of results) {
-      if (result.code !== 0) throw new Error(result.stderr);
-      parseNumstat(result.stdout, stats);
-    }
-    const files = status.stdout.split("\0").filter(Boolean).map((entry) => {
-      const xy = entry.slice(0, 2), path = entry.slice(3), fresh = xy === "??" || (!hasHead && xy.includes("A"));
-      const conflict = xy.includes("U") || xy === "AA" || xy === "DD";
-      const s = conflict ? "U" : xy.includes("D") ? "D" : fresh || xy.includes("A") ? "A" : "M";
-      return { path, status: s, fresh, ...(stats[path] ?? { add: 0, del: 0 }) };
-    });
-    return { files, diffArgs: hasHead ? ["HEAD"] : [], info: null, empty: "No uncommitted changes", scope: { id: "", words: "uncommitted changes" } };
-  }
-
-  async baseFiles(g, root, on, hasHead) {
+  /** The view's files: Branch (merge base to working tree) or one commit on the branch. */
+  async loadFiles(g, root, on, hasHead) {
     const none = (text, empty, pick = false) => ({ files: [], diffArgs: [], info: { text, pick }, empty, scope: null });
     if (!hasHead) return none("No commits yet", "No commits yet");
     const chosen = (shared(BASES) ?? {})[root], base = chosen ?? await this.detectBase(g, root, on);
     if (!base) return none("Base: none found", "Pick a base branch to compare against", true);
     const mb = await g(["merge-base", base, "HEAD"]);
     if (mb.code !== 0) return none(`Base: ${base}`, `No common history with ${base}`, true);
-    const from = mb.stdout.trim();
-    const [num, names, untracked, branch] = await Promise.all([
+    const from = mb.stdout.trim(), branch = (await g(["branch", "--show-current"])).stdout.trim() || null;
+    const info = { text: `Base: ${base}${chosen ? "" : " (auto)"}`, pick: true };
+    return this.mode === "commit" ? this.commitFiles(g, root, on, { base, from, branch, info }) : this.baseFiles(g, { base, from, branch, info });
+  }
+
+  async baseFiles(g, { base, from, branch, info }) {
+    const [num, names, untracked] = await Promise.all([
       g(["diff", from, "--numstat", "-z", "--no-renames"]),
       g(["diff", from, "--name-status", "-z", "--no-renames"]),
       g(["ls-files", "--others", "--exclude-standard", "-z"]),
-      g(["branch", "--show-current"]),
     ]);
     for (const r of [num, names, untracked]) if (r.code !== 0) throw new Error(r.stderr);
     const stats = parseNumstat(num.stdout);
     const files = parseNameStatus(names.stdout).map(({ code, path }) => ({ path, status: letter(code), fresh: false, ...(stats[path] ?? { add: 0, del: 0 }) }))
       .concat(untracked.stdout.split("\0").filter(Boolean).map((path) => ({ path, status: "A", fresh: true, add: 0, del: 0 })));
-    const name = branch.stdout.trim() || "HEAD";
-    return { files, diffArgs: [from], info: { text: `Base: ${base}${chosen ? "" : " (auto)"}`, pick: true }, empty: `No changes against ${base}`,
-      scope: { id: base, words: `all changes on ${name} since it left ${base} (merge base ${from.slice(0, 7)}), committed or not` } };
+    return { files, diffArgs: [from], from, branch, info, empty: `No changes against ${base}`,
+      scope: { id: base, words: `all changes on ${branch ?? "HEAD"} since it left ${base} (merge base ${from.slice(0, 7)}), committed or not` } };
   }
 
-  async turnFiles(g, root) {
-    const { turn, running } = this.turnFor(root);
-    const suffix = running ? " · agent working" : "";
-    if (!turn) return { files: [], diffArgs: [], info: { text: `No finished agent turn here yet${suffix}` }, empty: "Changes appear after an agent in this repo finishes a turn", scope: null };
-    const label = `${turn.label || "Agent"} · ${ago(turn.endedAt)}${suffix}`;
+  /** One commit between the merge base and HEAD: the chosen one, else the newest. */
+  async commitFiles(g, root, on, { base, from, branch, info }) {
+    const log = await g(["log", "--max-count=300", "--format=%H%x1f%h%x1f%ct%x1f%P%x1f%s%x1e", `${from}..HEAD`]);
+    if (log.code !== 0) throw new Error(log.stderr);
+    const commits = log.stdout.split("\x1e").map((r) => r.replace(/^\n/, "")).filter(Boolean).map((r) => {
+      const [sha, short, time, parents, subject] = r.split("\x1f");
+      return { sha, short, at: Number(time) * 1000, parent: parents.split(" ")[0] || null, subject: subject ?? "" };
+    });
+    if (!commits.length) return { files: [], diffArgs: [], info, branch, commits, empty: `No commits on ${branch ?? "HEAD"} since ${base}`, scope: null };
+    const want = (shared(COMMITS) ?? {})[repoKey(on, root)], commit = commits.find((c) => c.sha === want) ?? commits[0];
+    // A root commit has no parent; diff it against the empty tree.
+    const parent = commit.parent ?? (await g(["hash-object", "-t", "tree", "/dev/null"])).stdout.trim();
     const [num, names] = await Promise.all([
-      g(["diff", turn.start, turn.end, "--numstat", "-z", "--no-renames"]),
-      g(["diff", turn.start, turn.end, "--name-status", "-z", "--no-renames"]),
+      g(["diff", parent, commit.sha, "--numstat", "-z", "--no-renames"]),
+      g(["diff", parent, commit.sha, "--name-status", "-z", "--no-renames"]),
     ]);
-    const scope = { id: `${turn.start}..${turn.end}`, words: `the changes made during the last agent turn (${turn.label || "agent"}, ended ${ago(turn.endedAt)})` };
-    // Snapshot trees are unreferenced, so `git gc` may eventually prune old ones.
-    if (num.code !== 0 || names.code !== 0) return { files: [], diffArgs: [], info: { text: label }, empty: "This turn's snapshot is no longer available", scope };
+    for (const r of [num, names]) if (r.code !== 0) throw new Error(r.stderr);
     const stats = parseNumstat(num.stdout);
     const files = parseNameStatus(names.stdout).map(({ code, path }) => ({ path, status: letter(code), fresh: false, ...(stats[path] ?? { add: 0, del: 0 }) }));
-    return { files, diffArgs: [turn.start, turn.end], info: { text: label }, empty: "The last turn changed no files", scope };
+    const n = commits.indexOf(commit);
+    return { files, diffArgs: [parent, commit.sha], from: parent, target: commit.sha, branch, info, commits, commit, empty: "This commit changed no files",
+      scope: { id: commit.sha, words: `commit ${commit.short} "${commit.subject}" (${commits.length - n} of ${commits.length} on ${branch ?? "HEAD"} since ${base})` } };
+  }
+
+  /** Shows another commit in the Commit view; the newest one goes back to following the newest. */
+  chooseCommit(sha, cx) {
+    const all = { ...(shared(COMMITS) ?? {}) }, key = repoKey(this.on, this.root);
+    if (!key) return;
+    if (sha && sha !== this.commits[0]?.sha) all[key] = sha; else delete all[key];
+    this.choosingCommit = false;
+    setShared(COMMITS, all);
+    cx.notify();
+  }
+
+  /** Steps to an older (+1) or newer (-1) commit. */
+  stepCommit(dir, cx) {
+    const i = this.commits.findIndex((c) => c.sha === this.commit?.sha), next = this.commits[i + dir];
+    if (i >= 0 && next) this.chooseCommit(next.sha, cx);
   }
 
   // #endregion
@@ -454,9 +382,10 @@ export class Panel {
     if (!this.root || !this.space) return null;
     return {
       space: this.space, root: this.root, on: this.on ?? null, hasHead: this.hasHead, mode: this.mode, scope: this.scope, diffArgs: this.diffArgs,
-      key: this.reviewKey(), label: this.info?.text ?? null, agent: this.lastAgent[this.space] ?? null,
-      head: this.head ?? null, remote: remoteKey(this.on, this.root),
-      files: this.files.map(({ path, status, fresh, add, del, binary, sig, generated }) => ({ path, status, fresh: Boolean(fresh), add, del, binary: Boolean(binary), sig, generated })),
+      key: this.reviewKey(), label: this.commit ? `${this.commit.short} ${this.commit.subject}` : this.info?.text ?? null, agent: this.lastAgent[this.space] ?? null,
+      head: this.head ?? null, remote: remoteKey(this.on, this.root), repo: repoKey(this.on, this.root), target: this.target ?? null, branch: this.branch ?? null,
+      commitNav: this.commit ? { older: this.commits[this.commits.indexOf(this.commit) + 1]?.sha ?? null, newer: this.commits[this.commits.indexOf(this.commit) - 1]?.sha ?? null, newest: this.commits[0].sha } : null,
+      files: this.files.map(({ path, status, fresh, add, del, binary, sig, base, generated }) => ({ path, status, fresh: Boolean(fresh), add, del, binary: Boolean(binary), sig, base, generated })),
       order: this.ordered().map((f) => f.path),
     };
   }
@@ -539,7 +468,7 @@ export class Panel {
   // #endregion
 
   commit(cx) {
-    if (this.mode !== "worktree" || !this.message.trim() || !this.root || this.busy || this.loading || this.context !== this.key()) return;
+    if (this.mode !== "base" || !this.message.trim() || !this.root || this.busy || this.loading || this.context !== this.key()) return;
     const root = this.root, on = this.on, context = this.context, message = this.message.trim();
     this.busy = true; this.note_ = null;
     cx.spawn(async (cx) => {
@@ -571,6 +500,34 @@ export class Panel {
     return this.info.pick
       ? row.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.openPicker(cx)).child(div().text_color(t.dim).child(this.picking ? "▴" : "▾"))
       : row;
+  }
+
+  /** The shown commit, with steps to the older and newer ones and the list to pick from. */
+  commitLine(t) {
+    const c = this.commit, i = this.commits.indexOf(c);
+    const step = (id, label, tip, dir, enabled) => div().id(id).size(26).flex().flex_none().items_center().justify_center().rounded(6).text_size(15)
+      .text_color(enabled ? t.muted : t.dim).when(!enabled, (e) => e.opacity(0.4)).tooltip(tip)
+      .when(enabled, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click((_e, cx) => this.stepCommit(dir, cx))).child(label);
+    return h_flex().flex_none().mx(10).mt(4).gap(2).items_center()
+      .child(step("commit-older", "‹", "Older commit", 1, i < this.commits.length - 1))
+      .child(h_flex().id("commit-pick").flex_1().min_w(0).h(26).px(8).gap(6).items_center().rounded(6).text_size(13).cursor_pointer().hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => { this.choosingCommit = !this.choosingCommit; cx.notify(); })
+        .child(div().flex_none().font_family(settings().font_family ?? "JetBrains Mono").text_color(t.accent).child(c.short))
+        .child(div().flex_1().min_w(0).truncate().child(c.subject))
+        .child(div().flex_none().text_color(t.dim).child(`${this.commits.length - i}/${this.commits.length}`))
+        .child(div().flex_none().text_color(t.dim).child(this.choosingCommit ? "▴" : "▾")))
+      .child(step("commit-newer", "›", "Newer commit", -1, i > 0));
+  }
+
+  /** The branch's commits, newest first. */
+  commitList(t) {
+    return v_flex().id("commit-list").flex_none().mx(10).mt(4).p(4).rounded(8).border_1().border_color(t.border).bg(t.popover ?? t.raised).text_size(13)
+      .max_h(Math.min(360, Math.max(100, (this.panelHeight ?? 600) / (Number(settings().zoom) || 1) - 240))).overflow_y_scrollbar()
+      .children(this.commits.map((c) => h_flex().id(`commit-${c.sha}`).h(28).flex_none().px(8).gap(8).items_center().rounded(6).cursor_pointer()
+        .when(c === this.commit, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.chooseCommit(c.sha, cx))
+        .child(div().flex_none().font_family(settings().font_family ?? "JetBrains Mono").text_color(t.accent).child(c.short))
+        .child(div().flex_1().min_w(0).truncate().child(c.subject))
+        .child(div().flex_none().text_size(12).text_color(t.dim).child(ago(c.at)))));
   }
 
   picker(t) {
@@ -690,7 +647,6 @@ export class Panel {
   // #endregion
 
   render(cx) {
-    this.track(cx);
     if (pendingSent()) cx.timer.after(1, () => settlePending());
     const here = location();
     const agent = agents().find((a) => a.focused);
@@ -745,6 +701,8 @@ export class Panel {
       .child(this.modeTabs(t))
       .when(Boolean(this.info), (e) => e.child(this.infoLine(t)))
       .when(Boolean(this.picking && this.root), (e) => e.child(this.picker(t)))
+      .when(this.mode === "commit" && this.commits.length > 0, (e) => e.child(this.commitLine(t)))
+      .when(this.mode === "commit" && this.choosingCommit && this.commits.length > 0, (e) => e.child(this.commitList(t)))
       .when(this.files.length > 0, (e) => e.child(this.listBar(t, done, this.files.length)))
       .child(list)
       .when(this.limited, (e) => e.child(div().px(12).py(4).text_size(13).text_color(t.dim).child("Showing the first 1,000 changed files")))
@@ -752,7 +710,7 @@ export class Panel {
       .when(Boolean(reviewBar), (e) => e.child(reviewBar))
       .when(Boolean(remote), (e) => e.child(remote))
       .when(Boolean(sent), (e) => e.child(sent))
-      .when(this.mode === "worktree", (e) => e.child(h_flex().flex_none().p(10).gap(8).border_t(1).border_color(t.border)
+      .when(this.mode === "base", (e) => e.child(h_flex().flex_none().p(10).gap(8).border_t(1).border_color(t.border)
         .child(div().id("commit-message").flex_1().min_w(0).h(34).px(10).flex().items_center().rounded(8).border_1().border_color(this.typing ? t.accent : t.border).cursor_text().on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Input.new(this.input).h_full().text_size(14).text_color(t.foreground)))
         .child(div().id("commit").h(34).px(14).flex().items_center().rounded(8).bg(enabled ? t.solid : t.raised).text_color(enabled ? t.solid_foreground : t.dim).text_size(14).when(enabled, (el) => el.cursor_pointer()).on_click((_e, cx) => this.commit(cx)).child(this.busy ? "Committing…" : "Commit"))));
   }

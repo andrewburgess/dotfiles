@@ -4,8 +4,6 @@ import { spaces, panes, focused, exec, shared, setShared, settings } from "herdr
 
 /** This mod's folder name, for overlays, tabs and icons. */
 export const MOD = "review";
-/** Shared key: per-agent turn snapshots `{ [address]: { current, last } }`. */
-export const TURNS = "changes.turns";
 /** Shared key: per-repo base branch overrides `{ [root]: ref }`. */
 export const BASES = "changes.base";
 /** Shared key: draft review comments `{ [reviewKey]: Comment[] }`. */
@@ -22,8 +20,17 @@ export const TABS = "review.tabs";
 export const OPEN = "review.open";
 /** Shared key: the file each space's diff tab shows `{ [space]: path }`. */
 export const CURRENT = "review.current";
-/** Shared key: files marked reviewed `{ [reviewKey]: { [path]: { sig, at } } }`. */
-export const REVIEWED = "review.reviewed";
+/**
+ * Shared key: reviewed changes per repo `{ [repoKey]: { [path]: Edge[] } }`. An Edge `{ from, to, at, view }`
+ * says the change from blob `from` to blob `to` was reviewed (either side "absent" when the file didn't exist).
+ */
+export const REVIEWED = "review.marks";
+/** Shared key of the older per-view marks, cleared on start. */
+export const OLD_REVIEWED = "review.reviewed";
+/** Shared key: the commit each repo's Commit view shows `{ [repoKey]: sha }`; absent means the newest. */
+export const COMMITS = "review.commit";
+/** Shared key: the agent each repo's reviews were last explicitly sent to `{ [repoKey]: address }`. */
+export const SEND_TO = "review.sendTo";
 /** Shared key: reviews sent to an agent `{ [reviewKey]: Round[] }`, newest last. */
 export const HISTORY = "review.history";
 /** Shared key: the review waiting on the send dialog `{ key, at, round }`. */
@@ -35,18 +42,20 @@ export const REMOTE = "review.remote";
 
 /** Diff sources the panel can show. */
 export const MODES = [
-  { id: "worktree", label: "Uncommitted" },
   { id: "base", label: "Branch" },
-  { id: "turn", label: "Last turn" },
+  { id: "commit", label: "Commit" },
 ];
 
-const DEFAULTS = { view: "unified", listing: "flat", hideReviewed: false, whitespace: false, mode: "worktree", collapsed: {}, remoteInDiff: true, hideResolved: true };
+const DEFAULTS = { view: "unified", listing: "flat", hideReviewed: false, whitespace: false, mode: "base", collapsed: {}, remoteInDiff: true, hideResolved: true };
 
 /**
  * Settings kept across spaces and restarts: view, listing, hideReviewed, whitespace, mode, collapsed,
  * remoteInDiff (PR threads shown in the diff) and hideResolved (resolved PR threads left out).
  */
-export function prefs() { return { ...DEFAULTS, ...(shared(PREFS) ?? {}) }; }
+export function prefs() {
+  const p = { ...DEFAULTS, ...(shared(PREFS) ?? {}) };
+  return MODES.some((m) => m.id === p.mode) ? p : { ...p, mode: "base" };
+}
 
 export function setPref(key, value) { setShared(PREFS, { ...prefs(), [key]: value }); }
 
@@ -62,6 +71,9 @@ export const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", 
 
 /** Runs a read-only git command in a repo. */
 export const git = (root, on, args) => exec("git", [...READ, ...args], { cwd: root, on });
+
+/** Where a repo's reviewed marks, chosen commit and send target are kept: `machine:root`. */
+export const repoKey = (on, root) => root ? `${on ?? ""}:${root}` : null;
 
 /** Live tab ids in every space. */
 export const liveTabs = () => new Set(spaces().flatMap((s) => s.tabs.map((t) => t.id)));
@@ -102,28 +114,38 @@ export async function generatedPaths(root, on, paths) {
 }
 
 /**
+ * Blob ids of files in a tree, one git call per chunk of paths.
+ * @param tree A commit or tree id
+ * @returns `{ [path]: blob }`; a path not in the tree is "absent"
+ */
+export async function treeBlobs(root, on, tree, paths) {
+  const out = Object.fromEntries(paths.map((p) => [p, ABSENT]));
+  for (const part of chunks(paths)) {
+    const r = await git(root, on, ["ls-tree", "-r", "-z", tree, "--", ...part]);
+    if (r.code !== 0) continue;
+    for (const entry of r.stdout.split("\0")) {
+      const tab = entry.indexOf("\t");
+      if (tab > 0 && entry.slice(tab + 1) in out) out[entry.slice(tab + 1)] = entry.slice(0, tab).split(" ")[2];
+    }
+  }
+  return out;
+}
+
+/**
  * Each file's content as a blob id, so a reviewed mark can tell when the file changed.
  * Deleted files are "deleted".
  * @param files Changed files `{ path, status }`
- * @param tree The snapshot tree to read instead of the working tree (last-turn mode)
+ * @param tree The commit to read instead of the working tree (Commit view)
  * @returns `{ [path]: sig }`
  */
 export async function signatures(root, on, files, tree = null) {
   const sigs = {}, live = [];
   for (const f of files) if (f.status === "D") sigs[f.path] = "deleted"; else live.push(f.path);
+  if (tree) return { ...sigs, ...(await treeBlobs(root, on, tree, live)) };
   for (const part of chunks(live)) {
-    if (tree) {
-      const r = await git(root, on, ["ls-tree", "-r", "-z", tree, "--", ...part]);
-      if (r.code !== 0) continue;
-      for (const entry of r.stdout.split("\0")) {
-        const tab = entry.indexOf("\t");
-        if (tab > 0) sigs[entry.slice(tab + 1)] = entry.slice(0, tab).split(" ")[2];
-      }
-    } else {
-      const r = await git(root, on, ["hash-object", "--", ...part]);
-      if (r.code !== 0) continue;
-      r.stdout.trim().split("\n").forEach((h, i) => { sigs[part[i]] = h; });
-    }
+    const r = await git(root, on, ["hash-object", "--", ...part]);
+    if (r.code !== 0) continue;
+    r.stdout.trim().split("\n").forEach((h, i) => { sigs[part[i]] = h; });
   }
   return sigs;
 }
@@ -134,37 +156,69 @@ export async function signatures(root, on, files, tree = null) {
  */
 export async function storeBlob(session, file) {
   if (file.status === "D") return "deleted";
-  if (session.mode === "turn") return file.sig ?? null;
+  if (session.target) return file.sig ?? null;
   const r = await exec("git", ["hash-object", "-w", "--", file.path], { cwd: session.root, on: session.on }).catch(() => null);
   return r?.code === 0 ? r.stdout.trim() : null;
 }
 
-/** Whether a file is reviewed: "none", "done", or "changed" (marked, then its content changed). */
-export function reviewState(session, file) {
-  const mark = (shared(REVIEWED) ?? {})[session?.key]?.[file.path];
-  return !mark ? "none" : mark.sig === file.sig ? "done" : "changed";
+/** The "no such file" side of a reviewed change: added files' old side, deleted files' new side. */
+export const ABSENT = "absent";
+const node = (sig) => !sig || sig === "deleted" ? ABSENT : sig;
+/** Most reviewed changes kept per file; the oldest go first. */
+const MAX_EDGES = 40;
+
+const edgesOf = (session, path) => (shared(REVIEWED) ?? {})[session?.repo]?.[path] ?? [];
+
+/** Blobs reachable from `start` by following reviewed changes: `{ depth, at }` (steps from `start`, when that step was reviewed). */
+function reach(edges, start) {
+  const seen = new Map([[start, { depth: 0, at: 0 }]]), queue = [start];
+  while (queue.length) {
+    const blob = queue.shift(), depth = seen.get(blob).depth + 1;
+    for (const e of edges) if (e.from === blob && !seen.has(e.to)) { seen.set(e.to, { depth, at: e.at }); queue.push(e.to); }
+  }
+  return seen;
 }
 
 /**
- * Review state of many files at once, reading the shared marks a single time.
+ * How far a file's change in a view is covered by reviewed changes. "done" when a chain of
+ * reviewed changes leads from the view's old side to its new side (so reviewing each commit
+ * covers the Branch view); "changed" when the file has reviewed changes that don't; else "none".
+ * @returns `{ state, since, at }`: `since` is the furthest reviewed blob reachable from the old side
+ *   (for a "changes since your review" diff) and `at` when it was reviewed; both null if there is none
+ */
+export function reviewCover(session, file) {
+  const edges = edgesOf(session, file.path);
+  if (!edges.length) return { state: "none", since: null, at: null };
+  const from = node(file.base), to = node(file.sig), seen = reach(edges, from);
+  if (seen.has(to) && from !== to) return { state: "done", since: null, at: seen.get(to).at };
+  // The furthest reviewed content along the chain, the newest review breaking ties.
+  let since = null, best = null;
+  for (const [blob, r] of seen) if (blob !== from && blob !== ABSENT && (!best || r.depth > best.depth || (r.depth === best.depth && r.at > best.at))) { since = blob; best = r; }
+  return { state: "changed", since, at: best?.at ?? Math.max(...edges.map((e) => e.at)) };
+}
+
+/** Whether a file is reviewed: "none", "done", or "changed" (see `reviewCover`). */
+export const reviewState = (session, file) => reviewCover(session, file).state;
+
+/**
+ * Review state of many files at once.
  * @returns A map from file path to "none", "done", or "changed"
  */
 export function reviewStates(session, files) {
-  const marks = (shared(REVIEWED) ?? {})[session?.key] ?? {};
-  return new Map(files.map((f) => { const mark = marks[f.path]; return [f.path, !mark ? "none" : mark.sig === f.sig ? "done" : "changed"]; }));
+  const marks = (shared(REVIEWED) ?? {})[session?.repo] ?? {};
+  return new Map(files.map((f) => [f.path, marks[f.path]?.length ? reviewState(session, f) : "none"]));
 }
 
-export const reviewMark = (session, path) => (shared(REVIEWED) ?? {})[session?.key]?.[path] ?? null;
-
 /**
- * Stores many files' current content as blobs, one git call per chunk of paths.
+ * Stores many files' current content as blobs, one git call per chunk of paths, so a later
+ * "changes since your review" diff can read them. Commit views already have their blobs.
  * @returns `{ [path]: sig }`; a file that couldn't be read has no entry
  */
 async function storeBlobs(session, files) {
   const sigs = {}, live = [];
   for (const f of files) {
     if (f.status === "D") sigs[f.path] = "deleted";
-    else if (session.mode === "turn") { if (f.sig) sigs[f.path] = f.sig; }
+    else if (session.target) { if (f.sig) sigs[f.path] = f.sig; }
     else live.push(f.path);
   }
   for (const part of chunks(live)) {
@@ -182,18 +236,32 @@ async function storeBlobs(session, files) {
 export const setReviewed = (session, file, done) => setReviewedMany(session, [file], done);
 
 /**
- * Marks or unmarks several files as reviewed in a session, saving the marks once.
- * @param done True to mark each with its current content, false to clear their marks
+ * Marks or unmarks several files as reviewed. Marking records the view's change (old side to
+ * current content). Unmarking removes every reviewed change on a chain from the view's old side
+ * to its new side, wherever it was marked, so the file is no longer reviewed in this view.
+ * @param done True to mark, false to unmark
  */
 export async function setReviewedMany(session, files, done) {
+  if (!session?.repo) return;
   const sigs = done ? await storeBlobs(session, files) : {};
-  const all = { ...(shared(REVIEWED) ?? {}) }, marks = { ...(all[session.key] ?? {}) }, at = Date.now();
+  const all = { ...(shared(REVIEWED) ?? {}) }, marks = { ...(all[session.repo] ?? {}) }, at = Date.now();
   for (const file of files) {
-    if (done && sigs[file.path]) marks[file.path] = { sig: sigs[file.path], at }; else delete marks[file.path];
+    const from = node(file.base), list = marks[file.path] ?? [];
+    let next;
+    if (done) {
+      if (!sigs[file.path]) continue;
+      const to = node(sigs[file.path]);
+      next = [...list.filter((e) => e.from !== from || e.to !== to), { from, to, at, view: session.key }].slice(-MAX_EDGES);
+    } else {
+      // Edges on a chain from `from` to `to`: their start is reachable from `from` and `to` is reachable from their end.
+      const to = node(file.sig), ahead = reach(list, from);
+      next = list.filter((e) => !(ahead.has(e.from) && reach(list, e.to).has(to)));
+    }
+    if (next.length) marks[file.path] = next; else delete marks[file.path];
   }
-  if (Object.keys(marks).length) all[session.key] = marks; else delete all[session.key];
+  if (Object.keys(marks).length) all[session.repo] = marks; else delete all[session.repo];
   const month = Date.now() - 30 * 86400000;
-  for (const [k, m] of Object.entries(all)) if (Object.values(m).every((x) => x.at < month)) delete all[k];
+  for (const [k, m] of Object.entries(all)) if (Object.values(m).every((list) => list.every((e) => e.at < month))) delete all[k];
   setShared(REVIEWED, all);
 }
 
@@ -251,7 +319,14 @@ export function describe(session, path) {
   return f.binary ? `${what}, binary` : f.add || f.del ? `${what}, +${f.add} −${f.del}` : what;
 }
 
-export const where = (session, path) => `${session.root}/${path}${session.on ? ` (on ${session.on})` : ""}`;
+/** The repo or worktree a review is about, in words, so an agent in another space can find it. */
+export function repoWords(session, path = null) {
+  const at = path ? `${session.root}/${path}` : session.root;
+  const note = [session.branch && `branch ${session.branch}`, session.on && `on ${session.on}`].filter(Boolean).join(", ");
+  return note ? `${at} (${note})` : at;
+}
+
+export const where = (session, path) => repoWords(session, path);
 
 /**
  * Every draft comment, with its quoted lines, as one review message.
@@ -266,7 +341,7 @@ export function reviewMessage(session, comments) {
     return `### ${c.path}, ${span}${c.since ? " (in the changes since the last review)" : ""}\n${body}\n\nComment: ${c.text}`;
   });
   const n = list.length, s = n > 1 ? "s" : "";
-  const context = `Code review of ${session.root}${session.on ? ` (on ${session.on})` : ""}: ${session.scope?.words ?? "the shown changes"}. ${n} comment${s}. Line numbers are new-file numbers; "-" lines are removed.\n\n${parts.join("\n\n")}`;
+  const context = `Code review of ${repoWords(session)}: ${session.scope?.words ?? "the shown changes"}. ${n} comment${s}. Line numbers are new-file numbers; "-" lines are removed.\n\n${parts.join("\n\n")}`;
   const round = { id: `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, at: Date.now(), comments: list };
   return { title: `Review · ${n} comment${s}`, context, round };
 }
@@ -368,8 +443,7 @@ export async function setThreadResolved(key, root, on, id, resolved) {
 
 /** A review with no draft comments: what it is about, for a note or PR comments to go with. */
 export function generalMessage(session) {
-  const where = `${session.root}${session.on ? ` (on ${session.on})` : ""}`;
-  return { title: "Review · general feedback", context: `This is about the code review of ${where}: ${session.scope?.words ?? "the shown changes"}.` };
+  return { title: "Review · general feedback", context: `This is about the code review of ${repoWords(session)}: ${session.scope?.words ?? "the shown changes"}.` };
 }
 
 /** A thread's state in a word: "resolved", "outdated" or "open". */

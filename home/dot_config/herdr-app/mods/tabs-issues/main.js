@@ -1,13 +1,14 @@
 import { View, div, svg, image } from "gpui-kit";
-import { h_flex } from "gpui-base";
+import { h_flex, ScrollHandle } from "gpui-base";
 import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings, exec } from "herdr";
 import { location, overall, readyToMerge, onMainBranch } from "./pr-detect.js";
+import { openItem, parseItemUrl, TABS as ITEM_TABS } from "./open-item.js";
 
 const PR_WATCH_MS = 2000;
 const PR_REFRESH_MS = 60 * 1000;
 
 /** Side panels that aren't tied to a space; their toggles live in the status bar (`mods/my-status`). */
-const GLOBAL_PANELS = ["issues", "tasks", "appsignal"];
+const GLOBAL_PANELS = ["issues", "tasks", "notes", "appsignal"];
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -18,10 +19,29 @@ function find(node, id) {
   return null;
 }
 
+// Same as the agents mod: drops a status glyph, keeps a leading bracket or quote.
+const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
+
+// A tab Herdr named (unnamed, or after its program) follows its agent's live
+// title, as the agents list does; a name the person gave stays.
+function label(tab, lead) {
+  const prog = lead?.program?.name;
+  const base = tab.named ? tab.name : prog ?? "Terminal";
+  if (!lead?.program?.agent) return base;
+  const live = clean(lead.title);
+  // clean() would strip a path's leading ~ or /: test the title with only its status glyph gone.
+  const path = /^[~/]|^[A-Za-z]:\\/.test((lead.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
+  const telling = live && live !== lead.terminal && live !== prog && !path && !live.includes("@") && live.toLowerCase() !== lead.program.key;
+  return (tab.name === prog || !tab.named) && telling ? live : base;
+}
+
 export default class Tabs extends View {
   init(_props, cx) {
     this.pressed = null;
-    this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}");
+    this.scroll = ScrollHandle.new();
+    try { this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}"); } catch { this.panels = {}; }
+    if (!this.panels || typeof this.panels !== "object" || Array.isArray(this.panels)) this.panels = {};
+    this.swipe = { acc: 0, steps: 0, at: 0, last: 0 };
     this.prs = new Map();
     this.prKey = null;
     cx.timer.every(PR_WATCH_MS, (cx) => {
@@ -29,6 +49,29 @@ export default class Tabs extends View {
       if (loc?.key !== this.prKey) { this.prKey = loc?.key ?? null; this.fetchPr(loc, cx); }
     });
     cx.timer.every(PR_REFRESH_MS, (cx) => this.fetchPr(location(), cx));
+  }
+
+  // One tab per wheel notch. A touchpad or smooth-scrolling mouse sends many
+  // small events per gesture: a short swipe or one smoothed notch (about
+  // 25 px) switches one tab, a longer swipe keeps going a tab per 60 px, at
+  // most one every 100 ms so each shows.
+  wheel(e) {
+    if (e.delta_lines) {
+      if (e.delta_lines.y) run(e.delta_lines.y > 0 ? "tab.prev" : "tab.next");
+      return;
+    }
+    const s = this.swipe, now = Date.now();
+    // Phases often arrive only as moves (a macOS touchpad included): a pause
+    // or a turn starts a new gesture.
+    if (e.touch_phase === "started" || now - s.at > 250 || e.delta.y * s.acc < 0) Object.assign(s, { acc: 0, steps: 0 });
+    s.at = now;
+    s.acc += e.delta.y;
+    const need = s.steps ? 60 : 20;
+    if (Math.abs(s.acc) < need || now - s.last < 100) return;
+    s.acc -= Math.sign(s.acc) * need;
+    s.steps++;
+    s.last = now;
+    run(e.delta.y > 0 ? "tab.prev" : "tab.next");
   }
 
   // The PR button shows the active space's PR number and its checks at a glance.
@@ -40,9 +83,9 @@ export default class Tabs extends View {
           this.prs.set(loc.key, null);
           return cx.notify();
         }
-        const r = await exec("gh", ["pr", "view", "--json", "number,state,isDraft,reviewDecision,mergeStateStatus,statusCheckRollup"], { cwd: loc.cwd, on: loc.on });
+        const r = await exec("gh", ["pr", "view", "--json", "number,url,state,isDraft,reviewDecision,mergeStateStatus,statusCheckRollup"], { cwd: loc.cwd, on: loc.on });
         const pr = r.code === 0 ? JSON.parse(r.stdout) : null;
-        this.prs.set(loc.key, pr && { number: pr.number, state: pr.state, checks: overall(pr.statusCheckRollup), ready: readyToMerge(pr) });
+        this.prs.set(loc.key, pr && { number: pr.number, item: parseItemUrl(pr.url), cwd: loc.cwd, on: loc.on, state: pr.state, checks: overall(pr.statusCheckRollup), ready: readyToMerge(pr) });
       } catch {
         this.prs.delete(loc.key);
       }
@@ -90,15 +133,26 @@ export default class Tabs extends View {
     const t = theme();
     const space = spaces().find(p => p.active);
     const shown = space?.tabs ?? [];
+    const active = shown.findIndex(tab => tab.active);
+    const selected = shown[active]?.id;
+    if (selected !== this.selected || active !== this.selectedIndex) {
+      this.selected = selected;
+      this.selectedIndex = active;
+      if (active >= 0) this.scroll.scroll_to_item(active);
+    }
     const stop = (_e, cx) => cx.stop_propagation();
     const button = (id, label, action) => div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
       .on_mouse_down("left", stop).on_click(action).child(label);
     const item = (c, i) => {
-      const program = panes().find(p => p.tab === c.id && p.program?.agent)?.program ?? panes().find(p => p.tab === c.id)?.program;
-      const name = /^tb\d+$/.test(c.name) ? program?.name ?? "Terminal" : c.name;
-      // A Review diff tab shows the open file's type icon (see mods/review).
-      const fileIcon = (shared("review.tabIcons") ?? {})[c.id];
+      const lead = panes().find(p => p.tab === c.id && p.program?.agent) ?? panes().find(p => p.tab === c.id);
+      const program = lead?.program;
+      const name = label(c, lead);
+      // A Review diff tab shows the open file's type icon (see mods/review); an issue or PR tab its kind's.
+      const itemTab = (shared(ITEM_TABS) ?? {})[c.id];
+      const fileIcon = (shared("review.tabIcons") ?? {})[c.id] ?? (itemTab && `mods/github-item/tab-${itemTab.kind === "issue" ? "issue" : "pr"}.svg`);
       return h_flex().id(`tab-${c.id}`).h(29).px(10).gap(7).rounded(7).items_center().flex_none().text_size(12.8)
+        // A rename or status dot on this or an earlier tab can push the active one out.
+        .when(i <= active, el => el.on_size_change((_size, cx) => { this.scroll.scroll_to_item(active); cx.notify(); }))
         .border(1).border_color(c.active ? t.border : t.chrome).bg(c.active ? t.raised : t.chrome).text_color(c.active ? t.foreground : t.muted)
         .hover(s => s.bg(t.hover))
         .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.pressed = i; if (e.click_count === 2) run("tab.rename", { id: c.id }); })
@@ -131,20 +185,28 @@ export default class Tabs extends View {
         .border(1).border_color(t.ansi2).text_color(t.ansi2).child("Ready")))
       .when(Boolean(dot) && !pr.ready, el => el.child(div().size(7).rounded(4).bg(dot)
         .when(pr.checks === "pending", d => d.loop("opacity", { from: 0.35, to: 1, period: 1200 }))));
+    // A branch with a pull request opens it in its main-view tab; otherwise the PR panel lists them.
+    const prItem = pr?.item ? { ...pr.item, cwd: pr.cwd, on: pr.on } : null;
+    const activeItem = (shared(ITEM_TABS) ?? {})[shown[active]?.id];
+    const prTabShown = Boolean(prItem && activeItem?.kind === "pr" && activeItem.repo === prItem.repo && activeItem.number === prItem.number);
     const panelButton = (id, label, icon) => {
-      const on = panel && !panel.hidden && body?.active === id;
+      const opensTab = id === "pr" && Boolean(prItem);
+      const on = opensTab ? prTabShown : panel && !panel.hidden && body?.active === id;
       return h_flex().id(`panel-${id}`).h(26).px(8).gap(5).flex_none().items_center().rounded(6)
         .text_size(12).bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted)
         .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
         .on_click(() => {
-          if (on) run("layout.hide", { id: "panel" });
+          if (opensTab) openItem(prItem);
+          else if (on) run("layout.hide", { id: "panel" });
           else { run("layout.select", { stack: "panel-body", child: id }); run("layout.show", { id: "panel" }); }
         }).child(svg(icon).size(14)).child(label);
     };
     return h_flex().size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center().bg(t.chrome).border_b(1).border_color(t.border)
       .on_mouse_up("left", () => { this.pressed = null; })
-      .on_scroll_wheel(e => { if (Math.abs(e.delta.y) >= 1) run(e.delta.y > 0 ? "tab.prev" : "tab.next"); })
-      .child(h_flex().id("tab-scroll").flex_1().min_w(0).h_full().items_center().gap(3).overflow_x_scrollbar().children(shown.map(item)))
+      .on_scroll_wheel(e => this.wheel(e))
+      .child(h_flex().id("tab-scroll").flex_1().min_w(0).h_full().items_center().gap(3).overflow_x_scrollbar().track_scroll(this.scroll)
+        .on_size_change((_size, cx) => { if (active >= 0) { this.scroll.scroll_to_item(active); cx.notify(); } })
+        .children(shown.map(item)))
       .child(button("tab-new", "+", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 })))
       .when(enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
       .child(panelButton("graph", "Git", "mods/git-graph/icons/graph.svg"))

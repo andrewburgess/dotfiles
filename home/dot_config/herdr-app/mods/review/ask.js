@@ -1,6 +1,6 @@
 // Adapted from herdr-reviewer by Vytas Gavelis, MIT License (LICENSE-herdr-reviewer).
-import { agents, focused, openOverlay, notify, setShared } from "herdr";
-import { MOD, SENT, PENDING, reviewMessage, remoteItems, generalMessage } from "./store.js";
+import { agents, focused, openOverlay, notify, shared, setShared } from "herdr";
+import { MOD, SENT, PENDING, SEND_TO, reviewMessage, remoteItems, generalMessage } from "./store.js";
 
 /**
  * The agent a review goes to by default: the preferred address when it is in the space,
@@ -14,18 +14,38 @@ export function pickAgent(preferred = null) {
 }
 
 /**
+ * The agent a repo's review goes to by default: the one last picked for this repo when it still
+ * runs (in any space), else `pickAgent` in the shown space.
+ * @param repo The review's `repoKey`
+ * @returns The agent, or null to start Claude in the shown space
+ */
+export function sendTarget(repo, preferred = null) {
+  const remembered = repo ? (shared(SEND_TO) ?? {})[repo] : null;
+  return (remembered && agents().find((a) => a.address === remembered)) || pickAgent(preferred);
+}
+
+/** Remembers the agent a repo's reviews go to; null forgets it. */
+export function rememberTarget(repo, address) {
+  if (!repo) return;
+  const all = { ...(shared(SEND_TO) ?? {}) };
+  if (address) all[repo] = address; else delete all[repo];
+  setShared(SEND_TO, all);
+}
+
+/**
  * Opens the send dialog (this mod as a dialog overlay) with text for the agent.
  * @param options.title Short label shown in the dialog
  * @param options.context The formatted text the agent receives after the person's note
  * @param options.sent Shared key the dialog sets to the send time once the text went out
- * @param options.agent Preferred agent address
+ * @param options.agent Preferred agent address in the shown space
+ * @param options.repo The review's `repoKey`, for the agent last picked for it
  * @param options.remote PR comments the person may add, from `remoteItems`; they go only when the person opts in
  * @param options.general The context only says what the review is about, so a note or PR comments must go with it
  * @returns "dialog" when the dialog opened, "none" otherwise
  */
-export function ask({ title, context, sent = null, agent, remote = null, general = false }) {
+export function ask({ title, context, sent = null, agent, repo = null, remote = null, general = false }) {
   try {
-    openOverlay({ mod: MOD, kind: "dialog", width: 720, height: remote ? 660 : 600, props: { dialog: true, title, context, sent, agent: pickAgent(agent)?.address ?? null, remote, general } });
+    openOverlay({ mod: MOD, kind: "dialog", width: 720, height: remote ? 660 : 600, props: { dialog: true, title, context, sent, agent: sendTarget(repo, agent)?.address ?? null, repo, remote, general } });
     return "dialog";
   } catch (e) {
     notify({ title: "Couldn't open the send dialog", body: String(e), level: "error" });
@@ -39,8 +59,8 @@ export function ask({ title, context, sent = null, agent, remote = null, general
  * feedback: the person's note and any PR comments they pick.
  */
 export function submitReview(session, comments) {
-  if (!comments.length) { ask({ ...generalMessage(session), agent: session.agent, remote: remoteItems(session.remote), general: true }); return; }
+  if (!comments.length) { ask({ ...generalMessage(session), agent: session.agent, repo: session.repo, remote: remoteItems(session.remote), general: true }); return; }
   const { title, context, round } = reviewMessage(session, comments);
   setShared(PENDING, { key: session.key, at: Date.now(), round });
-  if (ask({ title, context, sent: SENT, agent: session.agent, remote: remoteItems(session.remote) }) === "none") setShared(PENDING, null);
+  if (ask({ title, context, sent: SENT, agent: session.agent, repo: session.repo, remote: remoteItems(session.remote) }) === "none") setShared(PENDING, null);
 }

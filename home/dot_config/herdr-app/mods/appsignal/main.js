@@ -3,7 +3,7 @@
 
 import { View, div, svg, PathBuilder, Background } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, TextView } from "gpui-base";
-import { exec, theme, settings, notify, shared, setShared, readTextFile, home } from "herdr";
+import { exec, theme, settings, notify, shared, setShared, readTextFile, home, run, spaces } from "herdr";
 
 const CLI = "appsignal-cli";
 const DEFAULT_APP = { id: "6386678fd2a5e4772f8e68a1", name: "Hugolith", environment: "production" };
@@ -19,6 +19,13 @@ const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "
 const DASH_KEY = "appsignal.dashboards";
 const GRAPHQL = "https://appsignal.com/graphql";
 const TOKEN_FILE = "Library/Application Support/appsignal/config.toml";
+
+/**
+ * Seconds before the CLI's token expires when CLI calls start running one at a time. Covers
+ * process start-up and any early-refresh skew the CLI applies; costs about two serialized polls
+ * per two-hour token.
+ */
+const TOKEN_MARGIN_S = 300;
 const TIMEFRAMES = [["R1H", "1h"], ["R4H", "4h"], ["R8H", "8h"], ["R12H", "12h"], ["R24H", "24h"], ["R48H", "48h"], ["R7D", "7d"], ["R30D", "30d"]];
 const DEFAULT_TIMEFRAME = "R24H";
 const MAX_SERIES = 8;
@@ -59,6 +66,15 @@ const MAX_PAGES = 25;
 const MAX_THRESHOLD = 2 ** 31 - 1;
 
 /**
+ * Per-machine launcher config, relative to home. Kept out of the mod folder so commands and
+ * profiles in it stay out of dotfiles. Shape:
+ * `{ "launchers": [{ label, argv, prompt?, task?, tab?, folder?, space?, ask?, kinds? }] }`.
+ * Strings take `{url}`, `{number}`, `{kind}`, `{title}`, `{app}`, `{environment}`; `argv`, `task`
+ * and `tab` also take `{prompt}`, which is `prompt` plus any context typed when `ask` is true.
+ */
+const LAUNCHERS_FILE = ".config/herdr-app/appsignal.local.json";
+
+/**
  * Turns a failed CLI run into one readable line. The CLI writes `{ "error": ... }` to stdout
  * and status text (plus an update banner drawn with `|` and `+`) to stderr.
  * @param r Result of `exec`
@@ -74,12 +90,31 @@ function cliError(r) {
   return AUTH_RE.test(msg) ? AUTH_HINT : msg;
 }
 
+/** Tail of the one-at-a-time CLI queue; module scope so every copy of the mod shares it. */
+let cliQueue = Promise.resolve();
+
+/** The in-flight `freshToken` call, shared by every caller until it settles. */
+let refreshing = null;
+
 /**
- * Runs `appsignal-cli --output json <args>` and parses its stdout.
+ * Runs `appsignal-cli --output json <args>` and parses its stdout. While the CLI's token is near
+ * expiry, calls run one at a time: the CLI refreshes inside whichever process finds the token
+ * expired, without a lock, so processes side by side would each mint a new OAuth grant.
  * @param args Command and flags after the global output flag
  * @returns Parsed JSON
  */
 async function cli(args) {
+  if (!(await tokenExpiring())) return runCli(args);
+  const turn = cliQueue.then(() => runCli(args));
+  cliQueue = turn.catch(() => {});
+  return turn;
+}
+
+/**
+ * @param args Command and flags after the global output flag
+ * @returns Parsed JSON
+ */
+async function runCli(args) {
   let r;
   try {
     r = await exec(CLI, ["--output", "json", ...args]);
@@ -199,25 +234,44 @@ function savedApp(v) {
 }
 
 /**
+ * @returns The `[oauth]` section of `appsignal-cli`'s config file; empty when it has none
+ */
+async function oauthSection() {
+  const text = await readTextFile(`${home().replace(/\/$/, "")}/${TOKEN_FILE}`);
+  return text?.split(/^\[oauth\]\s*$/m)[1]?.split(/^\[/m)[0] ?? "";
+}
+
+/**
  * Reads the OAuth access token `appsignal-cli` keeps in its config file.
  * @returns The token; never log or display it
  */
 async function readToken() {
-  const text = await readTextFile(`${home().replace(/\/$/, "")}/${TOKEN_FILE}`);
-  const section = text?.split(/^\[oauth\]\s*$/m)[1]?.split(/^\[/m)[0] ?? "";
-  const token = section.match(/^access_token\s*=\s*"([^"]+)"/m)?.[1];
+  const token = (await oauthSection()).match(/^access_token\s*=\s*"([^"]+)"/m)?.[1];
   if (!token) throw new Error(AUTH_HINT);
   return token;
 }
 
 /**
- * Makes a cheap CLI call so the CLI refreshes an expiring token, then reads the token.
+ * @returns True when the CLI's token expires within TOKEN_MARGIN_S or its expiry can't be read
+ */
+async function tokenExpiring() {
+  try {
+    const at = Number((await oauthSection()).match(/^expires_at\s*=\s*(\d+)/m)?.[1]);
+    return !at || at - Date.now() / 1000 < TOKEN_MARGIN_S;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Makes a cheap CLI call so the CLI refreshes an expiring token, then reads the token. Overlapping
+ * callers share one call.
  * @param appId App the call is made against
  * @returns A current access token
  */
-async function freshToken(appId) {
-  await cli(["apps", "info", "--app-id", appId]);
-  return readToken();
+function freshToken(appId) {
+  refreshing ??= cli(["apps", "info", "--app-id", appId]).then(() => readToken()).finally(() => { refreshing = null; });
+  return refreshing;
 }
 
 /**
@@ -420,6 +474,30 @@ function parseThreshold(text) {
   if (value < 1) return { error: "Enter a whole number of 1 or more" };
   if (value > MAX_THRESHOLD) return { error: "That number is too large" };
   return { value };
+}
+
+/**
+ * @param template Text with `{name}` placeholders
+ * @param vars Placeholder values
+ * @returns The text with known placeholders filled; unknown ones are left as written
+ */
+function fill(template, vars) {
+  return String(template).replace(/\{(\w+)\}/g, (m, k) => (k in vars ? String(vars[k]) : m));
+}
+
+/**
+ * @param text Contents of LAUNCHERS_FILE
+ * @returns Its launchers; throws on the first malformed one
+ */
+function parseLaunchers(text) {
+  const list = JSON.parse(text)?.launchers;
+  if (!Array.isArray(list)) throw new Error('expected a "launchers" array');
+  list.forEach((l, k) => {
+    if (typeof l?.label !== "string" || !Array.isArray(l.argv) || l.argv.length === 0 || !l.argv.every((a) => typeof a === "string")) {
+      throw new Error(`launcher ${k + 1} needs a "label" and a non-empty "argv" of strings`);
+    }
+  });
+  return list;
 }
 
 /**
@@ -690,6 +768,13 @@ export default class AppSignal extends View {
     this.threshold = InputState.new({ placeholder: "N" });
     this.threshold.on("change", (_e, cx) => { if (this.thresholdError) { this.thresholdError = null; cx.notify(); } });
     this.threshold.on("submit", (_e, cx) => { this.askNotify(); cx.notify(); });
+    this.launchers = [];
+    this.launchersError = null;
+    this.launching = null;
+    this.context = TextareaState.new({ placeholder: "Additional context (optional)…", rows: 3 });
+    this.context.set_auto_grow(3, 10);
+    this.context.on("submit", (_e, cx) => { if (this.launching && this.detail) this.launch(this.launching, this.detail); cx.notify(); });
+    this.loadLaunchers(cx);
     cx.spawn(async (cx) => {
       try {
         const r = await cli(["apps", "show-org"]);
@@ -850,8 +935,59 @@ export default class AppSignal extends View {
     this.noting = false;
     this.note.set_value("");
     this.closeNotifyPicker();
+    this.launching = null;
+    this.context.set_value("");
     this.loadDetail(d, cx);
+    this.loadLaunchers(cx);
     cx.notify();
+  }
+
+  /** Reads LAUNCHERS_FILE; a missing file means no launch buttons. */
+  loadLaunchers(cx) {
+    cx.spawn(async (cx) => {
+      try {
+        const text = await readTextFile(`${home().replace(/\/$/, "")}/${LAUNCHERS_FILE}`);
+        this.launchers = text ? parseLaunchers(text) : [];
+        this.launchersError = null;
+      } catch (e) {
+        this.launchers = [];
+        this.launchersError = `~/${LAUNCHERS_FILE}: ${message(e)}`;
+      }
+      cx.notify();
+    });
+  }
+
+  /** Launches right away, or first opens the context box when the launcher asks for one. */
+  startLaunch(l, d) {
+    if (!l.ask) return this.launch(l, d);
+    this.confirm = null;
+    this.launching = this.launching === l ? null : l;
+    if (this.launching) this.context.focus();
+  }
+
+  /**
+   * Opens a new Herdr tab running the launcher's command for an incident. With `space`, the tab
+   * goes in the space of that name (else the space at `folder`), which is created when missing.
+   */
+  launch(l, d) {
+    const i = d.incident ?? d.item;
+    const vars = {
+      url: this.url(d.kind, d.number), number: d.number, kind: d.kind,
+      title: d.kind === "exception" ? i.exceptionName ?? "Exception" : i.trigger?.name ?? "Anomaly",
+      app: this.app.name, environment: this.app.environment,
+    };
+    const context = l.ask ? this.context.value().trim() : "";
+    vars.prompt = [l.prompt ? fill(l.prompt, vars) : "", context].filter(Boolean).join("\n\n");
+    const name = fill(l.tab ?? `${l.label} #{number}`, vars);
+    const argv = l.argv.map((a) => fill(a, vars));
+    const task = l.task ? fill(l.task, vars) : undefined;
+    const folder = l.folder ? String(l.folder).replace(/^~(?=\/|$)/, home().replace(/\/$/, "")) : undefined;
+    // Unnamed spaces take their name from where their first terminal is now, so fall back to the folder.
+    const space = l.space ? spaces().find((s) => s.name === l.space) ?? (folder && spaces().find((s) => s.folder === folder)) : null;
+    if (l.space && !space) run("space.new", { name: l.space, folder, tab: name, argv, task });
+    else run("tab.new", { name, space: space?.id, folder, argv, task });
+    this.launching = null;
+    this.context.set_value("");
   }
 
   loadDetail(d, cx) {
@@ -1525,6 +1661,19 @@ export default class AppSignal extends View {
             .child(c.label))
           .child(this.button(t, "confirm-no", "Cancel", () => { this.confirm = null; })));
     }
+    if (this.launching) {
+      const l = this.launching;
+      return v_flex().gap(6).p(8).rounded(8).border_1().border_color(t.accent).bg(t.background)
+        .child(div().text_size(13).text_color(t.foreground).child(`${l.label} for #${d.number}`))
+        .child(Textarea.new(this.context).w_full().px(9).py(6).rounded(7).border_1().border_color(t.input)
+          .bg(t.surface).text_size(14).text_color(t.foreground))
+        .child(h_flex().gap(5)
+          .child(div().id("launch-go").px(10).h(24).flex().items_center().rounded(6).text_size(13).font_semibold()
+            .bg(t.solid).text_color(t.solid_foreground).hover((s) => s.opacity(0.88))
+            .on_click((_e, cx) => { this.launch(l, d); cx.notify(); })
+            .child("Launch"))
+          .child(this.button(t, "launch-cancel", "Cancel", () => { this.launching = null; })));
+    }
     return v_flex().gap(6)
       .child(h_flex().gap(5).flex_wrap().items_center()
         .child(this.renderStateControl(t, (d.incident ?? d.item).state))
@@ -1533,6 +1682,7 @@ export default class AppSignal extends View {
           this.noting = !this.noting;
           if (this.noting) this.note.focus();
         })))
+      .when(Boolean(this.launchersError), (el) => el.child(div().text_size(12).text_color(t.blocked).child(this.launchersError)))
       .when(d.kind === "exception", (el) => el.child(this.renderNotification(t, d)))
       .when(this.noting, (el) => el.child(v_flex().gap(5)
         .child(Textarea.new(this.note).w_full().px(9).py(6).rounded(7).border_1().border_color(t.input)
@@ -1581,11 +1731,16 @@ export default class AppSignal extends View {
       ["updated", i.updatedAt ? stamp(i.updatedAt) : null],
     ];
     const metaRows = [...rows, ...common].filter(([, v]) => v);
+    const launchers = this.launchers.filter((l) => !Array.isArray(l.kinds) || l.kinds.includes(d.kind));
     return v_flex().id("root").size_full().min_h(0).bg(t.surface).text_size(15)
       .child(v_flex().p(10).gap(8).flex_none().border_b(1).border_color(t.border)
-        .child(h_flex().items_center().justify_between()
-          .child(this.button(t, "back", exception ? "← Exceptions" : "← Alerts", () => { this.detail = null; this.confirm = null; }))
-          .child(this.button(t, "open-appsignal", "Open in AppSignal", () => this.open(this.url(d.kind, d.number)))))
+        .child(h_flex().gap(5).items_center()
+          .child(this.button(t, "back", exception ? "← Exceptions" : "← Alerts", () => { this.detail = null; this.confirm = null; this.launching = null; }))
+          .child(div().flex_1())
+          .children(launchers.map((l, k) => this.button(t, `launch-${k}`, l.ask ? `${l.label}…` : l.label,
+            () => this.startLaunch(l, d), this.launching === l ? t.accent_foreground : t.accent)
+            .when(this.launching === l, (b) => b.bg(t.accent))))
+          .child(this.button(t, "open-appsignal", "AppSignal ↗", () => this.open(this.url(d.kind, d.number)))))
         .child(h_flex().gap(8).items_start()
           .child(div().flex_none().text_color(t.dim).child(`#${d.number}`))
           .child(div().flex_1().min_w(0).font_semibold().text_color(firing ? t.blocked : t.foreground)

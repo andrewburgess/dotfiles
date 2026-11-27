@@ -1,10 +1,12 @@
 // Open issues for one repository from its ZenHub board, limited to the pipelines
 // before `until`. Props: { repo: "owner/name" (required), until: "On Dev" }.
 // Uses the ZenHub token from the `zh` CLI config and `gh` for the repo id and login.
+// Clicking an issue opens it in a main-view tab (mods/github-item).
 
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, TextView } from "gpui-base";
-import { exec, props, theme, notify, home, openOverlay } from "herdr";
+import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { exec, props, theme, home } from "herdr";
+import { openItem } from "./open-item.js";
 
 const DEFAULT_UNTIL = "On Dev";
 const ZENHUB_API = "https://api.zenhub.com/public/graphql";
@@ -75,8 +77,7 @@ export default class ProductIssues extends View {
     this.filter = "";
     this.loading = false;
     this.error = null;
-    this.detail = null;
-    this.input =InputState.new({ placeholder: "Filter by title, #number, label, or assignee…" });
+    this.input = InputState.new({ placeholder: "Filter by title, #number, label, or assignee…" });
     this.input.on("change", (_e, cx) => { this.filter = this.input.value(); cx.notify(); });
     this.refresh(cx);
     cx.timer.every(REFRESH_MS, (cx) => this.refresh(cx));
@@ -153,74 +154,6 @@ export default class ProductIssues extends View {
       || logins.some((l) => l.toLowerCase().includes(f));
   }
 
-  openUrl(url) {
-    exec("open", [url]).catch((e) => notify({ title: "Couldn't open link", body: String(e), level: "error" }));
-  }
-
-  /** Shows one issue's body and comments in place of the list, fetched fresh from GitHub. */
-  show(issue, cx) {
-    const detail = { issue, data: null, error: null };
-    this.detail = detail;
-    cx.notify();
-    cx.spawn(async (cx) => {
-      try {
-        const json = await gh(["issue", "view", String(issue.number), "--repo", this.repo,
-          "--json", "title,body,author,createdAt,state,url,comments"]);
-        detail.data = JSON.parse(json);
-      } catch (e) {
-        detail.error = String(e?.message ?? e);
-      }
-      cx.notify();
-    });
-  }
-
-  button(t, id, label, action) {
-    return div().id(id).px(8).h(24).flex().flex_none().items_center().rounded(6).text_size(13)
-      .text_color(t.muted).bg(t.raised).hover((s) => s.bg(t.hover).text_color(t.foreground))
-      .on_click((_e, cx) => action(cx))
-      .child(label);
-  }
-
-  markdown(t, id, text) {
-    return div().px(14).py(12).rounded(8).border(1).border_color(t.border).bg(t.background)
-      .text_size(16).line_height("25px").text_color(t.foreground)
-      .child(text?.trim()
-        ? TextView.markdown(id, text).selectable(true).on_link_click((url) => this.openUrl(url))
-        : div().text_size(13).text_color(t.dim).child("No description provided."));
-  }
-
-  renderDetail(t) {
-    const { issue, data, error } = this.detail;
-    const url = data?.url ?? issue.htmlUrl;
-    const comments = data?.comments ?? [];
-    return v_flex().id("root").size_full().min_h(0).bg(t.surface).text_size(15)
-      .child(v_flex().p(10).gap(8).flex_none().border_b(1).border_color(t.border)
-        .child(h_flex().items_center().justify_between()
-          .child(this.button(t, "back", "← Issues", (cx) => { this.detail = null; cx.notify(); }))
-          .child(this.button(t, "open-github", "Open in GitHub", () => this.openUrl(url))))
-        .child(h_flex().gap(8).items_start()
-          .child(div().flex_none().text_color(t.dim).child(`#${issue.number}`))
-          .child(div().flex_1().min_w(0).font_semibold().text_color(t.foreground).child(data?.title ?? issue.title)))
-        .child(div().text_size(13).text_color(error ? t.blocked : t.dim).child(
-          error ? error
-            : !data ? "Loading from GitHub…"
-            : `${data.state.toLowerCase()} · opened by @${data.author?.login ?? "ghost"} ${age(data.createdAt)} ago · ${comments.length} comment${comments.length === 1 ? "" : "s"}`)))
-      .child(v_flex().flex_1().min_h(0).overflow_y_scrollbar().p(10).gap(12)
-        .when(Boolean(data), (el) => el
-          .child(this.markdown(t, `body-${issue.number}`, data.body))
-          .children(comments.map((c, i) => v_flex().flex_none().gap(6).pt(10).border_t(1).border_color(t.border)
-            .child(h_flex().gap(6).text_size(13)
-              .child(div().font_semibold().text_color(t.muted).child(`@${c.author?.login ?? "ghost"}`))
-              .child(div().text_color(t.dim).child(`${age(c.createdAt)} ago`)))
-            .child(this.markdown(t, `comment-${issue.number}-${i}`, c.body))))))
-      .child(h_flex().p(10).flex_none().justify_end().border_t(1).border_color(t.border)
-        .child(div().id("wrangle").px(12).h(28).flex().items_center().rounded(7).text_size(13).font_semibold()
-          .text_color(t.solid_foreground).bg(t.solid).hover((s) => s.opacity(0.88))
-          .on_click(() => openOverlay({ mod: "wrangle-dialog", kind: "dialog", width: 480,
-            props: { issue: issue.number, title: data?.title ?? issue.title } }))
-          .child("Wrangle")));
-  }
-
   chip(t, id, label, on, action) {
     return div().id(id).px(9).h(26).flex().flex_none().items_center().rounded(7)
       .text_size(13).text_color(on ? t.accent_foreground : t.muted).bg(on ? t.accent : t.raised)
@@ -234,7 +167,7 @@ export default class ProductIssues extends View {
     const points = issue.estimate?.value;
     return v_flex().id(`issue-${issue.number}`).px(8).py(6).gap(4).rounded(7).flex_none()
       .hover((s) => s.bg(t.hover))
-      .on_click((_e, cx) => this.show(issue, cx))
+      .on_click(() => openItem({ kind: "issue", repo: this.repo, number: issue.number }))
       .child(h_flex().gap(8).items_start()
         .child(div().flex_none().w(56).whitespace_nowrap().text_color(t.dim).child(`#${issue.number}`))
         .child(div().flex_1().min_w(0).text_color(t.foreground).child(issue.title))
@@ -249,7 +182,6 @@ export default class ProductIssues extends View {
 
   render(cx) {
     const t = theme();
-    if (this.detail) return this.renderDetail(t);
     const groups = this.groups
       .filter((g) => !this.pipeline || g.name === this.pipeline)
       .map((g) => ({ name: g.name, issues: g.issues.filter((i) => this.matches(i)) }));

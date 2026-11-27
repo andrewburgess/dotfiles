@@ -2,7 +2,7 @@
 // by Vytas Gavelis, MIT License (LICENSE-herdr-reviewer).
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
-import { spaces, panes, agents, focused, exec, readTextFile, watchFolder, theme, settings, shared, setShared, props, nextCommand, run } from "herdr";
+import { spaces, panes, agents, focused, exec, readTextFile, watchFolder, theme, settings, shared, setShared, props, nextCommand, run, window } from "herdr";
 import { tokenize, languageOf } from "./highlight.js";
 import { palette } from "./palette.js";
 import { ask, pickAgent } from "./ask.js";
@@ -59,6 +59,9 @@ function location() {
 // the folder watch would see it, and every refresh would start the next one.
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
 const countLines = (text) => text ? text.split("\n").length - Number(text.endsWith("\n")) : 0;
+// Edits the folder watch can't see (another machine, a missed event) are looked for this
+// often while the window is in front; the shipped Changes panel uses the same period.
+const POLL_MS = 10000;
 
 // A throwaway index keeps the user's staging area untouched; copying the real one first
 // lets `add -A` reuse its stat cache. Includes untracked files, skips ignored ones.
@@ -185,8 +188,9 @@ export default class Changes extends View {
     // Enter adds; shift-enter is the textarea's own newline, so its submit is ignored.
     this.note.on("submit", (e, cx) => { if (!e?.shift) this.addComment(cx); });
     this.note.on("change", (_e, cx) => { this.noteText = this.note.value(); if (this.composer?.editing) this.rebuild(); cx.notify(); });
+    this.sched = { dirtyAt: 0, pollAt: 0, watchAt: 0, catchUp: false };
     this.refresh(cx);
-    cx.timer.every(10000, (cx) => this.refresh(cx));
+    cx.timer.every(500, (cx) => this.refreshIfDue(cx));
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
@@ -338,27 +342,53 @@ export default class Changes extends View {
     this.scrollX = 0; this.rebuild(); cx.notify();
   }
 
+  /**
+   * Refreshes after the folder watch saw an edit (once a slow repo's backoff has passed), or
+   * every POLL_MS; never while the window is in the background, catching up when it returns.
+   */
+  refreshIfDue(cx) {
+    const active = window()?.active !== false, s = this.sched;
+    const refocused = active && this.windowActive === false;
+    this.windowActive = active;
+    if (refocused && (s.dirtyAt || !this.watching)) s.catchUp = true;
+    if (!active || this.loading || this.busy) return;
+    const now = Date.now();
+    if (s.catchUp || (s.dirtyAt && now >= s.watchAt) || now >= s.pollAt) this.refresh(cx);
+  }
+
   watch(root, cx) {
-    if (this.on || this.watched === root) return;
-    this.watched = root;
+    if (this.on || this.watching?.root === root) return;
+    this.watching?.pending?.cancel();
+    const watch = { root };
+    this.watching = watch;
     cx.spawn(async (cx) => {
       try {
-        while (this.watched === root) {
-          await watchFolder(root);
-          if (this.watched === root) this.refresh(cx);
+        while (this.watching === watch) {
+          watch.pending = watchFolder(root);
+          const paths = await watch.pending;
+          if (paths.length && this.watching === watch) {
+            this.sched.dirtyAt = Date.now() + 1;
+            this.refreshIfDue(cx);
+          }
         }
-      } catch { this.watched = null; }
+      } catch { if (this.watching === watch) this.watching = null; }
     });
   }
 
   refresh(cx) {
-    if (this.loading || this.busy) return;
     const { cwd, on } = location(), context = this.key(), place = JSON.stringify({ cwd, on });
     if (context !== this.context) {
-      if (place !== this.place) { this.message = ""; this.input.set_value(""); this.watched = null; this.picking = false; }
+      if (place !== this.place) { this.message = ""; this.input.set_value(""); this.watching?.pending?.cancel(); this.watching = null; this.picking = false; }
       this.context = context; this.place = place; this.root = null; this.files = []; this.open = null; this.info = null; this.scope = null;
       this.setLines([]); this.error = null; this.note_ = null; this.closed = false; this.limited = false; this.composer = null;
+      // A load still running for the last folder or mode (a slow git) must not hold this one.
+      this.loading = false;
+      this.sched = { dirtyAt: 0, pollAt: 0, watchAt: 0, catchUp: false };
     }
+    if (this.loading || this.busy) return;
+    const s = this.sched, started = Date.now();
+    s.catchUp = false;
+    s.pollAt = s.watchAt = started + POLL_MS;
     if (!cwd) return;
     this.loading = true;
     cx.spawn(async (cx) => {
@@ -386,7 +416,17 @@ export default class Changes extends View {
           catch { if (this.key() === context) this.setLines(["Cannot preview this diff (too large or unreadable)"]); }
         }
       } catch (e) { if (this.key() === context) this.error = String(e?.message ?? e); }
-      finally { this.loading = false; cx.notify(); }
+      finally {
+        if (this.context === context) {
+          this.loading = false;
+          // An expensive repo waits five times as long as its last refresh took, up to a minute.
+          const finished = Date.now(), took = finished - started, delay = took < 500 ? 0 : Math.min(60000, 5 * took);
+          s.watchAt = finished + delay;
+          s.pollAt = finished + Math.max(POLL_MS, delay);
+          if (s.dirtyAt <= started) s.dirtyAt = 0;
+        }
+        cx.notify();
+      }
     });
   }
 
@@ -979,6 +1019,7 @@ export default class Changes extends View {
     this.track(cx);
     this.applyOpenRequest(cx);
     if (this.key() !== this.context) this.refresh(cx);
+    else this.refreshIfDue(cx);
     this.syncDrafts();
     // The dialog reports a sent review through a shared key; the drafts go.
     const sentAt = shared(SENT);

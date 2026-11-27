@@ -7,7 +7,7 @@ import { tokenize, languageOf } from "./highlight.js";
 import { palette } from "./palette.js";
 import { ask, submitReview } from "./ask.js";
 import {
-  MOD, MODES, SESSIONS, TABS, TAB_ICONS, OPEN, CURRENT, prefs, setPref, zoom, git, storeBlob, reviewState, reviewMark, setReviewed,
+  MOD, MODES, SESSIONS, TABS, TAB_ICONS, OPEN, CURRENT, COMMITS, prefs, setPref, zoom, git, storeBlob, reviewState, reviewCover, setReviewed,
   draftsOf, setDrafts, historyOf, dismissSent, settlePending, pendingSent, describe, where,
   ago, remoteOf, threadSpan, threadStatus, remoteItems, setThreadResolved,
 } from "./store.js";
@@ -184,12 +184,25 @@ export class DiffTab {
   file(s = this.session()) { return s && this.path ? s.files.find((f) => f.path === this.path) ?? null : null; }
 
   /** Showing only what changed since the file was marked reviewed: the default once it changed. */
-  since(s = this.session(), f = this.file(s)) { return Boolean(f) && reviewState(s, f) === "changed" && !this.sinceOff.has(f.path) && f.status !== "D" && reviewMark(s, f.path)?.sig !== "deleted"; }
+  since(s = this.session(), f = this.file(s)) {
+    if (!f || this.sinceOff.has(f.path) || f.status === "D") return null;
+    const cover = reviewCover(s, f);
+    return cover.state === "changed" ? cover.since : null;
+  }
 
   /** Everything the shown diff depends on; a change reloads it. */
   loadKey(s, f) {
     if (!s || !f) return `none:${this.path}`;
     return JSON.stringify([s.root, s.on, s.mode, s.scope?.id, s.diffArgs, f.path, f.sig, f.status, prefs().whitespace, this.since(s, f), f.generated && !this.shownGenerated.has(f.path)]);
+  }
+
+  /** Shows another commit in the Commit view (`older` or `newer`). */
+  stepCommit(which) {
+    const s = this.session(), sha = s?.commitNav?.[which];
+    if (!sha || !s.repo) return;
+    const all = { ...(shared(COMMITS) ?? {}) };
+    if (sha === s.commitNav.newest) delete all[s.repo]; else all[s.repo] = sha;
+    setShared(COMMITS, all);
   }
 
   // #region Navigation
@@ -284,15 +297,15 @@ export class DiffTab {
     cx.spawn(async (cx) => {
       try {
         let lines, text = null;
-        const since = this.since(s, f), end = s.mode === "turn" ? s.diffArgs[1] : null;
+        const since = this.since(s, f), end = s.target ?? null;
         if (f.status !== "D" && !f.binary) {
           text = end ? await git(s.root, s.on, ["show", `${end}:${path}`]).then((r) => r.code === 0 ? r.stdout : null).catch(() => null)
             : await readTextFile(`${s.root}/${path}`, { on: s.on }).catch(() => null);
           if (text?.includes("\0") || (text?.length ?? 0) > 2000000) text = null;
         }
         if (since) {
-          const cur = await storeBlob(s, f), mark = reviewMark(s, path);
-          const r = await git(s.root, s.on, ["diff", ...ws, "--no-ext-diff", "--no-color", mark.sig, cur]);
+          const cur = await storeBlob(s, f);
+          const r = await git(s.root, s.on, ["diff", ...ws, "--no-ext-diff", "--no-color", since, cur]);
           lines = r.code === 0 ? this.hunkLines(r.stdout, "No changes since your review" + (ws.length ? " (ignoring whitespace)" : "")) : [`Your reviewed copy is gone (${r.stderr.trim()}); showing the full diff is still possible`];
         } else if (f.fresh) {
           if (text === null) lines = [f.binary ? "Binary file · no text diff" : "Cannot preview this file (binary, too large, or unreadable)"];
@@ -643,7 +656,7 @@ export class DiffTab {
     const words = this.since() ? "the changes since the last review" : s.scope?.words ?? "the shown changes";
     const head = indexes ? `In ${where(s, this.path)}, ${span || "these lines"} of the diff (${words}; new-file line numbers; - lines are removed):` : `The diff of ${where(s, this.path)} (${words}):`;
     const lines = indexes ? { new: rows.filter((r) => r.newNo !== undefined).map((r) => r.newNo), old: rows.filter((r) => r.oldNo !== undefined).map((r) => r.oldNo) } : null;
-    ask({ title, context: `${head}\n${this.quote(rows)}`, agent: s.agent, remote: remoteItems(s.remote, { path: this.path, lines }) });
+    ask({ title, context: `${head}\n${this.quote(rows)}`, agent: s.agent, repo: s.repo, remote: remoteItems(s.remote, { path: this.path, lines }) });
     cx.notify();
   }
 
@@ -830,6 +843,12 @@ export class DiffTab {
           .cursor_pointer().hover((st) => st.opacity(0.88)).on_click((_e, cx) => this.reviewAndNext(cx)).child("Reviewed & next")));
   }
 
+  navButton(t, id, label, tip, enabled, action) {
+    return div().id(id).size(24).flex().flex_none().items_center().justify_center().rounded(5).text_size(15).tooltip(tip)
+      .text_color(enabled ? t.muted : t.dim).when(!enabled, (e) => e.opacity(0.4))
+      .when(enabled, (e) => e.cursor_pointer().hover((st) => st.bg(t.hover).text_color(t.foreground)).on_click(action)).child(label);
+  }
+
   /** View options, then Submit review (with drafts) or Ask about diff. */
   toolbar(t, s) {
     const p = prefs(), n = draftsOf(s?.key).length, canAsk = Boolean(this.path && this.rows.length);
@@ -847,6 +866,9 @@ export class DiffTab {
         .child(seg("view-split", "Split", p.view === "split", (_e, cx) => this.setView("split", cx))))
       .child(toggle("whole-file", "Whole file", this.wholeFile, (_e, cx) => this.setWholeFile(!this.wholeFile, cx)))
       .child(toggle("whitespace", "Ignore whitespace", p.whitespace, () => setPref("whitespace", !p.whitespace)))
+      .when(Boolean(s?.commitNav), (e) => e
+        .child(this.navButton(t, "diff-commit-older", "‹", "Older commit (,)", Boolean(s.commitNav.older), () => this.stepCommit("older")))
+        .child(this.navButton(t, "diff-commit-newer", "›", "Newer commit (.)", Boolean(s.commitNav.newer), () => this.stepCommit("newer"))))
       .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(t.dim).child([mode, s?.label].filter(Boolean).join(" · ")))
       .when(n > 0, (e) => e
         .child(div().id("review-discard").h(26).px(8).flex().items_center().rounded(6).text_size(13).text_color(t.dim).cursor_pointer().hover((st) => st.bg(t.hover).text_color(t.foreground)).on_click((_e, cx) => this.setComments([], cx)).child("Discard"))
@@ -878,12 +900,14 @@ export class DiffTab {
   /** When the file changed after it was marked reviewed: which diff is shown, and the way to the other. */
   sinceBanner(t, s, f) {
     if (!f || reviewState(s, f) !== "changed" || f.status === "D") return null;
-    const mark = reviewMark(s, f.path), on = this.since(s, f);
+    const cover = reviewCover(s, f), on = Boolean(this.since(s, f));
+    const words = !cover.since ? `Parts of this file were reviewed ${ago(cover.at)} in another view, not this change · showing the full diff`
+      : on ? `Changed since you reviewed it ${ago(cover.at)} · showing only what changed since` : `Changed since you reviewed it ${ago(cover.at)} · showing the full diff`;
     return h_flex().flex_none().h(36).px(12).gap(8).items_center().bg(t.blocked + "1f").border_b(1).border_color(t.border).text_size(13)
-      .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(on ? `Changed since you reviewed it ${ago(mark.at)} · showing only what changed since` : `Changed since you reviewed it ${ago(mark.at)} · showing the full diff`))
-      .child(div().id("since-toggle").h(26).px(8).flex().items_center().rounded(6).text_color(t.accent).cursor_pointer().hover((st) => st.bg(t.hover))
+      .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(words))
+      .when(Boolean(cover.since), (e) => e.child(div().id("since-toggle").h(26).px(8).flex().items_center().rounded(6).text_color(t.accent).cursor_pointer().hover((st) => st.bg(t.hover))
         .on_click((_e, cx) => { if (on) this.sinceOff.add(f.path); else this.sinceOff.delete(f.path); cx.notify(); })
-        .child(on ? "Show full diff" : "Show changes since review"));
+        .child(on ? "Show full diff" : "Show changes since review")));
   }
 
   /** Single-key shortcuts; never while the comment box is open, since its textarea has the keys. */
@@ -898,6 +922,7 @@ export class DiffTab {
       v: () => this.toggleReviewed(cx), r: () => this.reviewAndNext(cx), c: () => this.commentFile(cx),
       s: () => this.setView(prefs().view === "split" ? "unified" : "split", cx), e: () => this.setWholeFile(!this.wholeFile, cx),
       w: () => setPref("whitespace", !prefs().whitespace), "[": () => this.history(-1, cx), "]": () => this.history(1, cx),
+      ",": () => this.stepCommit("older"), ".": () => this.stepCommit("newer"),
     }[shift ? "" : k];
     if (!act) return;
     act(); cx.stop_propagation(); cx.notify();
@@ -913,6 +938,13 @@ export class DiffTab {
     if (!this.path && s?.order.length) {
       const last = (shared(CURRENT) ?? {})[this.space];
       cx.timer.after(1, (cx) => { if (!this.path) this.go(s.order.includes(last) ? last : s.order[0], cx, false); });
+    }
+    // Another commit or base: stay on the file if it changed there too, else start at the first file.
+    const scope = s ? `${s.mode}:${s.scope?.id ?? ""}` : null;
+    if (scope !== this.scopeShown) {
+      const first = this.scopeShown !== undefined && s && this.path && !s.files.some((x) => x.path === this.path) ? s.order[0] : null;
+      this.scopeShown = scope;
+      if (first) cx.timer.after(1, (cx) => this.go(first, cx, false));
     }
     const f = this.file(s);
     if (this.loadKey(s, f) !== this.loadedKey) this.load(cx);
@@ -964,7 +996,7 @@ export class DiffTab {
         .child(div().id("show-generated").h(30).px(12).flex().items_center().self_start().rounded(7).bg(t.raised).cursor_pointer().hover((st) => st.bg(t.hover))
           .on_click((_e, cx) => { this.shownGenerated.add(f.path); cx.notify(); }).child("Show diff"))))
       .when(Boolean(f && this.rows.length) && !this.composer && !generated, (e) => e.child(div().absolute().bottom(16).right(14).px(8).py(3).rounded(6).bg(t.raised + "e0").text_size(12).text_color(t.dim)
-        .child("click a line to comment · right-click to ask · n/p files · v reviewed · r reviewed & next · c file comment · o VS Code · s split · e whole file · w whitespace")))
+        .child((s?.commitNav ? ", . commits · " : "") + "click a line to comment · right-click to ask · n/p files · v reviewed · r reviewed & next · c file comment · o VS Code · s split · e whole file · w whitespace")))
       .when(Boolean(this.composer), (e) => e.child(this.box(t, target)));
 
     // Mouse moves arrive only while the pointer is over the tab, so leaving it ends a drag.

@@ -1,12 +1,13 @@
 // The pull request for the active space's branch: status, checks, reviews and description.
-// On the repo's main branch it lists every open pull request instead; one can be inspected
-// or checked out into a new worktree space.
+// On the repo's main branch it lists every open pull request instead. A pull request opens
+// in its own main-view tab (mods/github-item), which can check it out into a worktree space.
 // Follows the focused terminal's folder (else the space's first terminal) and asks `gh` there.
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, TextView, InputState, Input } from "gpui-base";
-import { exec, theme, notify, run, spaces, panes, home } from "herdr";
+import { exec, theme, notify } from "herdr";
 import { location, check, latest, overall, readyToMerge, onMainBranch } from "./detect.js";
+import { openItem, parseItemUrl } from "./open-item.js";
 
 const FIELDS = [
   "number", "title", "url", "state", "isDraft", "author", "baseRefName", "headRefName",
@@ -49,74 +50,13 @@ function age(iso) {
   return `${Math.floor(mins / 43200)}mo`;
 }
 
-/**
- * Turns a branch into a folder name, matching the shipped worktree mod's checkout paths.
- * @param branch Branch name
- * @returns Filesystem-safe name
- */
-const slug = (branch) => branch.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
-
-/**
- * The space whose terminals are inside a folder.
- * @param path Checkout folder
- * @param on Machine name, null for this computer
- * @returns The space, or undefined
- */
-function spaceAt(path, on) {
-  const inside = (cwd) => cwd === path || cwd.startsWith(`${path}/`);
-  return spaces().find((s) => (s.machine ?? null) === (on ?? null)
-    && panes().some((p) => p.cwd && s.tabs.some((t) => t.id === p.tab) && inside(p.cwd)));
-}
-
-const result = (r, what) => {
-  if (r.code !== 0) throw new Error((r.stderr ?? "").trim() || `${what} exited ${r.code}`);
-  return r.stdout.trim();
-};
-
-/**
- * Puts a checkout on a PR's branch at the PR's head commit. `gh pr checkout` goes first
- * (fast-forward, fork remotes, upstream tracking). When it can't, such as a local branch
- * made from the base branch instead of the PR, the branch is moved to the PR's head only
- * if nothing would be lost: no uncommitted changes and no local commits missing from every
- * remote.
- * @param path Checkout folder
- * @param pr Pull request with number, headRefName, headRefOid and isCrossRepository
- * @param on Machine name, null for this computer
- * @returns null once the checkout is on the PR, else why it was left alone
- */
-async function alignToPr(path, pr, on) {
-  const git = (args) => exec("git", args, { cwd: path, on });
-  const branch = pr.headRefName, head = pr.headRefOid;
-  const onPr = async () => (await git(["branch", "--show-current"])).stdout.trim() === branch
-    && (!head || (await git(["merge-base", "--is-ancestor", head, "HEAD"])).code === 0);
-  if (await onPr()) return null;
-  const co = await exec("gh", ["pr", "checkout", String(pr.number)], { cwd: path, on });
-  if (co.code === 0 && await onPr()) return null;
-  if (!head) return co.stderr.trim() || `gh pr checkout exited ${co.code}`;
-
-  result(await git(["fetch", "origin", `refs/pull/${pr.number}/head`]), "git fetch");
-  if ((await git(["status", "--porcelain"])).stdout.trim()) return "It has uncommitted changes.";
-  if ((await git(["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`])).code === 0
-    && (await git(["rev-list", "--max-count=1", `refs/heads/${branch}`, "--not", "--remotes"])).stdout.trim()) {
-    return `Local ${branch} has commits that aren't on any remote.`;
-  }
-  result(await git(["checkout", "-B", branch, head]), "git checkout");
-  if (!pr.isCrossRepository && (await git(["fetch", "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`])).code === 0) {
-    await git(["branch", `--set-upstream-to=origin/${branch}`, branch]);
-  }
-  return null;
-}
-
 export default class SpacePr extends View {
   init(_props, cx) {
     this.cache = new Map();
-    this.details = new Map();
     this.loc = null;
     this.loading = false;
     this.showPassed = false;
-    this.selected = null;
     this.filter = "";
-    this.opening = null;
     this.input = InputState.new({ placeholder: "Filter pull requests" });
     this.input.on("change", (_e, cx) => { this.filter = this.input.value(); cx.notify(); });
     this.watch(cx);
@@ -129,25 +69,7 @@ export default class SpacePr extends View {
     if (loc?.key === this.loc?.key) return;
     this.loc = loc;
     this.showPassed = false;
-    this.selected = null;
     this.refresh(cx);
-  }
-
-  detailKey(n) {
-    return `${this.loc?.key}#${n}`;
-  }
-
-  /** The cached entry for what's shown now: the selected PR's details, else the space's. */
-  current() {
-    if (!this.loc) return null;
-    return this.selected != null ? this.details.get(this.detailKey(this.selected)) : this.cache.get(this.loc.key);
-  }
-
-  select(cx, n) {
-    this.selected = n;
-    this.showPassed = false;
-    this.refresh(cx);
-    cx.notify();
   }
 
   async fetchSpace(loc) {
@@ -162,76 +84,31 @@ export default class SpacePr extends View {
     return { error: r.stderr.trim() || `gh exited ${r.code}` };
   }
 
-  async fetchDetail(loc, n) {
-    const r = await exec("gh", ["pr", "view", String(n), "--json", FIELDS], { cwd: loc.cwd, on: loc.on });
-    if (r.code === 0) return { pr: JSON.parse(r.stdout) };
-    return { error: r.stderr.trim() || `gh exited ${r.code}` };
-  }
-
   refresh(cx) {
     const loc = this.loc;
     if (!loc || this.loading) return cx.notify();
     this.loading = true;
     cx.notify();
-    const n = this.selected;
     cx.spawn(async (cx) => {
       let entry;
       try {
-        entry = n != null ? await this.fetchDetail(loc, n) : await this.fetchSpace(loc);
+        entry = await this.fetchSpace(loc);
       } catch (e) {
         entry = { error: String(e?.message ?? e) };
       }
       entry.at = Date.now();
-      if (n != null) this.details.set(`${loc.key}#${n}`, entry);
-      else this.cache.set(loc.key, entry);
+      this.cache.set(loc.key, entry);
       this.loading = false;
       cx.notify();
-      if (this.loc && !this.current()) this.refresh(cx);
+      if (this.loc && !this.cache.get(this.loc.key)) this.refresh(cx);
     });
   }
 
-  /**
-   * Shows a PR's branch in its own worktree space: the worktree already on that branch, else
-   * a new checkout under ~/.herdr/worktrees/<repo>/ (where the worktree mod puts them). Either
-   * way the checkout is brought to the PR's head commit (see `alignToPr`).
-   */
-  openWorktree(cx, pr) {
-    const loc = this.loc;
-    if (!loc || this.opening != null) return;
-    this.opening = pr.number;
-    cx.notify();
-    cx.spawn(async (cx) => {
-      try {
-        const git = async (args, cwd) => result(await exec("git", args, { cwd, on: loc.on }), "git");
-        const main = (await git(["rev-parse", "--path-format=absolute", "--git-common-dir"], loc.cwd)).replace(/\/\.git$/, "");
-        const existing = (await git(["worktree", "list", "--porcelain"], main)).split(/\n\n+/)
-          .map((b) => ({ path: b.match(/^worktree (.+)$/m)?.[1], branch: b.match(/^branch refs\/heads\/(.+)$/m)?.[1] }))
-          .find((w) => w.path && w.branch === pr.headRefName);
-        if (existing) {
-          const why = await alignToPr(existing.path, pr, loc.on).catch((e) => String(e?.message ?? e));
-          if (why) notify({ title: `Left ${pr.headRefName} as it was`, body: `Not moved to #${pr.number}'s latest commit. ${why}`, level: "warning" });
-          const s = spaceAt(existing.path, loc.on);
-          if (s) run("space.select", { id: s.id });
-          else run("space.new", { folder: existing.path, machine: loc.on });
-          return;
-        }
-        const userHome = loc.on ? result(await exec("sh", ["-c", 'printf %s "$HOME"'], { on: loc.on }), "sh") : home();
-        const path = `${userHome}/.herdr/worktrees/${main.split("/").pop()}/${slug(pr.headRefName)}`;
-        await git(["worktree", "add", "--detach", path], main);
-        const why = await alignToPr(path, pr, loc.on).catch((e) => String(e?.message ?? e));
-        if (why) {
-          await exec("git", ["worktree", "remove", "--force", path], { cwd: main, on: loc.on });
-          throw new Error(why);
-        }
-        // Left unnamed so the space follows the checkout and nests under its repo.
-        run("space.new", { folder: path, machine: loc.on });
-      } catch (e) {
-        notify({ title: `Couldn't open #${pr.number} in a worktree`, body: String(e?.message ?? e), level: "error" });
-      } finally {
-        this.opening = null;
-        cx.notify();
-      }
-    });
+  /** Opens a pull request in its main-view tab, which checks out from this space's folder. */
+  show(pr) {
+    const target = parseItemUrl(pr.url);
+    if (target) openItem({ ...target, cwd: this.loc?.cwd ?? null, on: this.loc?.on ?? null });
+    else this.open(pr.url);
   }
 
   open(url) {
@@ -293,7 +170,7 @@ export default class SpacePr extends View {
         .border(1).border_color(t.success).text_color(t.success).text_size(14)
         .child(div().font_semibold().child("✓ Ready to merge"))
         .child(div().text_color(t.muted).child("Approved and all checks passed"))))
-      .child(h_flex().id("title").gap(8).items_start().hover((s) => s.opacity(0.85)).on_click(() => this.open(pr.url))
+      .child(h_flex().id("title").gap(8).items_start().cursor_pointer().hover((s) => s.opacity(0.85)).on_click(() => this.show(pr))
         .child(div().flex_none().text_color(t.dim).child(`#${pr.number}`))
         .child(div().flex_1().min_w(0).font_semibold().text_color(t.foreground).child(pr.title)))
       .child(div().pt(4).text_size(13).text_color(t.dim).child(`${pr.headRefName} → ${pr.baseRefName} · @${pr.author.login} · updated ${age(pr.updatedAt)} ago`))
@@ -317,13 +194,6 @@ export default class SpacePr extends View {
         : div().px(6).text_size(13).text_color(t.dim).child("No description"));
   }
 
-  button(t, id, label, onClick, primary = false) {
-    return div().id(id).px(8).h(26).flex().flex_none().items_center().rounded(6).text_size(13).cursor_pointer()
-      .when(primary, (el) => el.bg(t.solid).text_color(t.solid_foreground).hover((s) => s.opacity(0.9)))
-      .when(!primary, (el) => el.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-      .on_click(onClick).child(label);
-  }
-
   renderList(t, list) {
     const f = this.filter.trim().toLowerCase();
     const rows = list.filter((p) => !f || `#${p.number} ${p.title} ${p.headRefName} ${p.author.login}`.toLowerCase().includes(f));
@@ -332,7 +202,7 @@ export default class SpacePr extends View {
       const dot = { fail: t.blocked, pending: t.working, pass: t.success }[checks];
       const review = REVIEW[p.reviewDecision];
       return v_flex().id(`pr-${p.number}`).px(8).py(6).gap(2).rounded(6).cursor_pointer()
-        .hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.select(cx, p.number))
+        .hover((s) => s.bg(t.hover)).on_click(() => this.show(p))
         .child(h_flex().gap(8).items_center()
           .child(div().flex_none().text_color(t.dim).child(`#${p.number}`))
           .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(p.title))
@@ -351,18 +221,6 @@ export default class SpacePr extends View {
       .when(rows.length === 0, (el) => el.child(div().px(8).text_size(13).text_color(t.dim).child(list.length ? "No matching pull requests" : "No open pull requests")));
   }
 
-  renderDetail(t, entry) {
-    const pr = entry?.pr;
-    const opening = this.opening === this.selected;
-    return v_flex()
-      .child(h_flex().pb(10).gap(6).items_center().justify_between()
-        .child(this.button(t, "back", "← All pull requests", (_e, cx) => { this.selected = null; cx.notify(); }))
-        .when(pr?.state === "OPEN", (el) => el.child(this.button(t, "worktree", opening ? "Opening…" : "Open in worktree", (_e, cx) => this.openWorktree(cx, pr), true))))
-      .child(!entry ? div().text_size(13).text_color(t.dim).child(`Loading #${this.selected}…`)
-        : entry.error ? div().text_color(t.blocked).text_size(13).child(entry.error)
-        : this.renderPr(t, pr));
-  }
-
   render(cx) {
     // `idle` is the agent-idle status color (often gray), not a success color.
     const t = { ...theme(), success: theme().ansi2 };
@@ -372,19 +230,19 @@ export default class SpacePr extends View {
     const body = !loc ? div().text_size(13).text_color(t.dim).child("No folder for this space")
       : !entry ? div().text_size(13).text_color(t.dim).child("Looking for a pull request…")
       : entry.error ? div().text_color(t.blocked).text_size(13).child(entry.error)
-      : listing ? (this.selected != null ? this.renderDetail(t, this.current()) : this.renderList(t, entry.list))
+      : listing ? this.renderList(t, entry.list)
       : entry.none ? v_flex().gap(4).child(div().text_size(13).text_color(t.muted).child(`No pull request for ${loc.branch ?? "this branch"}`))
           .child(div().text_size(13).text_color(t.dim).child(loc.cwd))
       : this.renderPr(t, entry.pr);
     return v_flex().id("root").size_full().min_h(0).bg(t.surface).text_size(15)
       .child(h_flex().p(10).flex_none().items_center().justify_between().border_b(1).border_color(t.border)
         .child(h_flex().gap(6).items_center().min_w(0)
-          .child(div().font_semibold().text_color(t.foreground).child(listing && this.selected == null ? "Pull requests" : "Pull request"))
+          .child(div().font_semibold().text_color(t.foreground).child(listing ? "Pull requests" : "Pull request"))
           .child(div().truncate().text_size(13).text_color(t.dim).child(loc ? `${loc.name}${loc.branch ? ` · ${loc.branch}` : ""}` : "")))
         .child(div().id("refresh").px(8).h(24).flex().flex_none().items_center().rounded(6).text_size(13)
           .text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => this.refresh(cx))
           .child(this.loading ? "Refreshing…" : "Refresh")))
-      .child(v_flex().id(listing && this.selected != null ? "detail-scroll" : "scroll").flex_1().min_h(0).overflow_y_scrollbar().p(12).child(body));
+      .child(v_flex().id("scroll").flex_1().min_h(0).overflow_y_scrollbar().p(12).child(body));
   }
 }

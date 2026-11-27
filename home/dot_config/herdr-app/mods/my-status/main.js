@@ -29,6 +29,7 @@ const spotifyCommand = (verb) => `if application "Spotify" is running then tell 
 const GLOBAL_PANELS = [
   { id: "issues", label: "Issues", icon: "mods/product-issues/issues.svg" },
   { id: "tasks", label: "Tasks", icon: "mods/taskwarrior/tasks.svg" },
+  { id: "notes", label: "Notes", icon: "mods/scratchpad/scratchpad.svg" },
   { id: "appsignal", label: "AppSignal", icon: "mods/appsignal/appsignal.svg" },
 ];
 
@@ -167,8 +168,8 @@ export default class MyStatus extends View {
       .child(h_flex().flex_1().min_w(0).gap(16).items_center().overflow_hidden()
         .child(label(space?.machine ? "server" : "monitor", space?.machine ?? "This computer"))
         .when(Boolean(space?.branch), el => el.child(label("branch", space.branch)))
-        .child(h_flex().gap(6).items_center().child(div().size(6).rounded(3).bg(t.dim)).child(`${list.length} agents`)
-          .when(needs > 0, el => el.child(div().text_color(t.blocked).child(`· ${needs} needs you`)))))
+        .child(h_flex().gap(6).items_center().child(div().size(6).rounded(3).bg(t.dim)).child(`${list.length} ${list.length === 1 ? "agent" : "agents"}`)
+          .when(needs > 0, el => el.child(div().text_color(t.blocked).child(`· ${needs} ${needs === 1 ? "needs" : "need"} you`)))))
       .when(Boolean(spotify), el => el.child(spotify))
       .child(h_flex().flex_1().min_w(0).gap(16).items_center().justify_end()
         .when(Boolean(globalPanels), el => el.child(globalPanels))
