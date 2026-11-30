@@ -91,20 +91,11 @@ function treeFiles(node) {
 
 export class Panel {
   init(_props, cx) {
-    this.files = []; this.message = ""; this.detected = {}; this.branches = []; this.filter = "";
+    this.files = []; this.detected = {}; this.branches = []; this.filter = "";
     this.lastAgent = {}; this.published = null; this.historyOpen = false; this.remoteOpen = false; this.handle = cx.focus_handle();
-    this.input = InputState.new({ placeholder: "Commit message" });
-    this.input.on("change", (_e, cx) => {
-      const hadMessage = Boolean(this.message.trim());
-      this.message = this.input.value();
-      if (hadMessage !== Boolean(this.message.trim())) cx.notify();
-    });
-    this.input.on("submit", (_e, cx) => this.commit(cx));
-    this.input.on("focus", (_e, cx) => { this.typing = true; cx.notify(); });
-    this.input.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
     this.search = InputState.new({ placeholder: "Filter branches" });
     this.search.on("change", (_e, cx) => { this.filter = this.search.value(); cx.notify(); });
-    for (const old of ["changes.fullTabs", "changes.fullOpen", OLD_REVIEWED]) if (shared(old) != null) setShared(old, null);
+    for (const old of ["changes.fullTabs", "changes.fullOpen", "changes.turns", OLD_REVIEWED]) if (shared(old) != null) setShared(old, null);
     const stored = shared(PREFS)?.mode;
     if (stored === "worktree" || stored === "turn") setPref("mode", "base");
     this.dirtyAt = 0; this.refreshedAt = 0;
@@ -215,11 +206,11 @@ export class Panel {
   }
 
   refresh(cx) {
-    if (this.loading || this.busy) { if (this.loading) this.again = true; return; }
+    if (this.loading) { this.again = true; return; }
     this.dirtyAt = 0; this.refreshedAt = Date.now();
     const { cwd, on, space } = location(), context = this.key(), place = JSON.stringify({ cwd, on });
     if (context !== this.context) {
-      if (place !== this.place) { this.message = ""; this.input.set_value(""); this.watched = null; this.picking = false; }
+      if (place !== this.place) { this.watched = null; this.picking = false; }
       this.context = context; this.place = place; this.root = null; this.files = []; this.info = null; this.scope = null; this.commits = []; this.commit = null; this.choosingCommit = false;
       this.error = null; this.note_ = null; this.limited = false;
     }
@@ -485,23 +476,6 @@ export class Panel {
 
   // #endregion
 
-  commit(cx) {
-    if (this.mode !== "base" || !this.message.trim() || !this.root || this.busy || this.loading || this.context !== this.key()) return;
-    const root = this.root, on = this.on, context = this.context, message = this.message.trim();
-    this.busy = true; this.note_ = null;
-    cx.spawn(async (cx) => {
-      try {
-        for (const args of [["add", "-A"], ["commit", "-m", message]]) {
-          const r = await exec("git", args, { cwd: root, on });
-          if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
-        }
-        if (this.key() === context) { this.message = ""; this.input.set_value(""); }
-      } catch (e) { if (this.key() === context) this.note_ = `Commit failed: ${e}`; }
-      finally { this.busy = false; this.refresh(cx); cx.notify(); }
-    });
-    cx.notify();
-  }
-
   // #region Chrome
 
   modeTabs(t) {
@@ -684,7 +658,6 @@ export class Panel {
     const threads = {};
     for (const th of remoteOf(s?.remote)?.threads ?? []) if (!th.resolved) (threads[th.path] ??= []).push(th);
     const ctx = { perFile, tree, threads, states, collapsed: new Set(p.collapsed[this.root] ?? []), current: s ? (shared(CURRENT) ?? {})[s.space] : null };
-    const enabled = Boolean(this.message.trim() && this.root && !this.busy && !this.loading);
     const n = drafts.length, sent = this.history(t), remote = this.remoteSection(t);
 
     const header = h_flex().h(44).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
@@ -713,7 +686,6 @@ export class Panel {
       .size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(15).track_focus(this.handle)
       .on_key_down((e, cx) => {
         if (e.key === "escape" && this.picking) { this.picking = false; this.handle.focus(); cx.stop_propagation(); cx.notify(); return; }
-        if (e.key === "escape" && this.typing) { this.typing = false; this.handle.focus(); cx.stop_propagation(); cx.notify(); }
       })
       .child(header)
       .child(this.modeTabs(t))
@@ -727,10 +699,7 @@ export class Panel {
       .when(Boolean(this.note_), (e) => e.child(div().px(10).py(6).text_size(13).text_color(t.ansi1).child(this.note_)))
       .when(Boolean(reviewBar), (e) => e.child(reviewBar))
       .when(Boolean(remote), (e) => e.child(remote))
-      .when(Boolean(sent), (e) => e.child(sent))
-      .when(this.mode === "base", (e) => e.child(h_flex().flex_none().p(10).gap(8).border_t(1).border_color(t.border)
-        .child(div().id("commit-message").flex_1().min_w(0).h(34).px(10).flex().items_center().rounded(8).border_1().border_color(this.typing ? t.accent : t.border).cursor_text().on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Input.new(this.input).h_full().text_size(14).text_color(t.foreground)))
-        .child(div().id("commit").h(34).px(14).flex().items_center().rounded(8).bg(enabled ? t.solid : t.raised).text_color(enabled ? t.solid_foreground : t.dim).text_size(14).when(enabled, (el) => el.cursor_pointer()).on_click((_e, cx) => this.commit(cx)).child(this.busy ? "Committing…" : "Commit"))));
+      .when(Boolean(sent), (e) => e.child(sent));
   }
 }
 

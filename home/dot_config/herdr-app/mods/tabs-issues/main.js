@@ -2,7 +2,7 @@ import { View, div, svg, image } from "gpui-kit";
 import { h_flex, ScrollHandle } from "gpui-base";
 import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings } from "herdr";
 import { location, overall, readyToMerge, lookupPr } from "./pr-detect.js";
-import { openItem, parseItemUrl, TABS as ITEM_TABS } from "./open-item.js";
+import { TABS as ITEM_TABS } from "./open-item.js";
 
 const PR_WATCH_MS = 2000;
 const PR_REFRESH_MS = 60 * 1000;
@@ -87,7 +87,7 @@ export default class Tabs extends View {
           return cx.notify();
         }
         const pr = r.code === 0 ? JSON.parse(r.stdout) : null;
-        this.prs.set(loc.key, pr && { number: pr.number, item: parseItemUrl(pr.url), cwd: loc.cwd, on: loc.on, state: pr.state, checks: overall(pr.statusCheckRollup), ready: readyToMerge(pr) });
+        this.prs.set(loc.key, pr && { number: pr.number, state: pr.state, checks: overall(pr.statusCheckRollup), ready: readyToMerge(pr) });
       } catch {
         this.prs.delete(loc.key);
       }
@@ -187,19 +187,13 @@ export default class Tabs extends View {
         .border(1).border_color(t.ansi2).text_color(t.ansi2).child("Ready")))
       .when(Boolean(dot) && !pr.ready, el => el.child(div().size(7).rounded(4).bg(dot)
         .when(pr.checks === "pending", d => d.loop("opacity", { from: 0.35, to: 1, period: 1200 }))));
-    // A branch with a pull request opens it in its main-view tab; otherwise the PR panel lists them.
-    const prItem = pr?.item ? { ...pr.item, cwd: pr.cwd, on: pr.on } : null;
-    const activeItem = (shared(ITEM_TABS) ?? {})[shown[active]?.id];
-    const prTabShown = Boolean(prItem && activeItem?.kind === "pr" && activeItem.repo === prItem.repo && activeItem.number === prItem.number);
     const panelButton = (id, label, icon) => {
-      const opensTab = id === "pr" && Boolean(prItem);
-      const on = opensTab ? prTabShown : panel && !panel.hidden && body?.active === id;
+      const on = panel && !panel.hidden && body?.active === id;
       return h_flex().id(`panel-${id}`).h(26).px(8).gap(5).flex_none().items_center().rounded(6)
         .text_size(12).bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted)
         .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
         .on_click(() => {
-          if (opensTab) openItem(prItem);
-          else if (on) run("layout.hide", { id: "panel" });
+          if (on) run("layout.hide", { id: "panel" });
           else { run("layout.select", { stack: "panel-body", child: id }); run("layout.show", { id: "panel" }); }
         }).child(svg(icon).size(14)).child(label);
     };

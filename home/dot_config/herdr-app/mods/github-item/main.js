@@ -5,8 +5,8 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, TextView, Avatar, AvatarImage, AvatarFallback } from "gpui-base";
-import { exec, props, theme, settings, window, notify, openOverlay, appHome } from "herdr";
-import { openItem, parseItemUrl } from "./open.js";
+import { exec, props, theme, settings, window, notify, openOverlay, appHome, focused, shared, run, spaces } from "herdr";
+import { openItem, parseItemUrl, TABS } from "./open.js";
 import { checkoutPr } from "./checkout.js";
 
 // GitHub's GraphQL budget is 5,000 points an hour and this query costs a few, so a handful
@@ -261,15 +261,32 @@ export default class GithubItem extends View {
     else if (url) exec("open", [url]).catch((e) => notify({ title: "Couldn't open link", body: String(e), level: "error" }));
   }
 
+  /** Checks the PR out into its worktree space, then moves this tab there when it was in another space. */
   checkout(cx) {
     const pr = this.data;
     if (!pr || this.checkingOut || !this.item.cwd) return;
+    // Mods can't ask which tab they're in; the click focused this one, which TABS confirms.
+    const f = focused(), mine = (shared(TABS) ?? {})[f?.tab];
+    const here = mine?.kind === this.item.kind && mine.repo === this.item.repo && mine.number === this.item.number ? f : null;
     this.checkingOut = true;
     cx.notify();
     cx.spawn(async (cx) => {
-      try { await checkoutPr(pr, { cwd: this.item.cwd, on: this.item.on }); }
-      catch (e) { notify({ title: `Couldn't check out #${pr.number}`, body: String(e?.message ?? e), level: "error" }); }
-      finally { this.checkingOut = false; cx.notify(); }
+      try {
+        const to = await checkoutPr(pr, { cwd: this.item.cwd, on: this.item.on });
+        if (here && to.space !== here.space) {
+          await openItem({ ...this.item, cwd: to.path, space: to.space });
+          // openItem reports its own failures; keep this tab unless the item now shows elsewhere.
+          const left = new Set(spaces().find((s) => s.id === here.space)?.tabs.map((t) => t.id) ?? [here.tab]);
+          const moved = Object.entries(shared(TABS) ?? {}).some(([id, v]) => !left.has(id)
+            && v.kind === this.item.kind && v.repo === this.item.repo && v.number === this.item.number);
+          // Closing this tab ends this view, so nothing may follow it.
+          if (moved) return run("tab.close", { id: here.tab });
+        }
+      } catch (e) {
+        notify({ title: `Couldn't check out #${pr.number}`, body: String(e?.message ?? e), level: "error" });
+      }
+      this.checkingOut = false;
+      cx.notify();
     });
   }
 

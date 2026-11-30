@@ -66,8 +66,17 @@ async function alignToPr(path, pr, on) {
  * way the checkout is brought to the PR's head commit (see `alignToPr`).
  * @param pr Pull request with number, headRefName, headRefOid and isCrossRepository
  * @param loc `{ cwd, on }`: any folder in a checkout of the PR's repository
+ * @returns `{ space, path }`: the space now shown and the checkout's folder
  */
 export async function checkoutPr(pr, loc) {
+  // `run` returns nothing; the CLI answers with the new space's id.
+  const newSpace = async (folder) => {
+    const r = await exec("herdr-app", ["do", "space.new", JSON.stringify({ folder, ...(loc.on ? { machine: loc.on } : {}) })]);
+    let made = null;
+    try { made = JSON.parse(r.stdout); } catch {}
+    if (r.code !== 0 || !made?.space) throw new Error(made?.error ?? (r.stderr.trim() || `herdr-app exited ${r.code}`));
+    return made.space;
+  };
   const git = async (args, cwd) => result(await exec("git", args, { cwd, on: loc.on }), "git");
   const main = (await git(["rev-parse", "--path-format=absolute", "--git-common-dir"], loc.cwd)).replace(/\/\.git$/, "");
   const existing = (await git(["worktree", "list", "--porcelain"], main)).split(/\n\n+/)
@@ -77,9 +86,9 @@ export async function checkoutPr(pr, loc) {
     const why = await alignToPr(existing.path, pr, loc.on).catch((e) => String(e?.message ?? e));
     if (why) notify({ title: `Left ${pr.headRefName} as it was`, body: `Not moved to #${pr.number}'s latest commit. ${why}`, level: "warning" });
     const s = spaceAt(existing.path, loc.on);
-    if (s) run("space.select", { id: s.id });
-    else run("space.new", { folder: existing.path, machine: loc.on });
-    return;
+    if (!s) return { space: await newSpace(existing.path), path: existing.path };
+    run("space.select", { id: s.id });
+    return { space: s.id, path: existing.path };
   }
   const userHome = loc.on ? result(await exec("sh", ["-c", 'printf %s "$HOME"'], { on: loc.on }), "sh") : home();
   const path = `${userHome}/.herdr/worktrees/${main.split("/").pop()}/${slug(pr.headRefName)}`;
@@ -90,5 +99,5 @@ export async function checkoutPr(pr, loc) {
     throw new Error(why);
   }
   // Left unnamed so the space follows the checkout and nests under its repo.
-  run("space.new", { folder: path, machine: loc.on });
+  return { space: await newSpace(path), path };
 }

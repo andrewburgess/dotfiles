@@ -10,14 +10,15 @@ export const TABS = "github-item.tabs";
 const opening = new Set();
 
 /**
- * Shows an issue or pull request in the active space: selects the tab already showing it,
- * else opens a new one.
- * @param item `{ kind: "pr" | "issue", repo: "owner/name", number, cwd?, on?, title? }`; `cwd`
- *   and `on` name a checkout of the repo, which the tab needs for Checkout
+ * Shows an issue or pull request in a space (the active one unless `space` names another):
+ * selects the tab there already showing it, else opens a new one.
+ * @param item `{ kind: "pr" | "issue", repo: "owner/name", number, cwd?, on?, space?, title? }`;
+ *   `cwd` and `on` name a checkout of the repo, which the tab needs for Checkout
  */
 export async function openItem(item) {
-  const space = spaces().find((s) => s.active);
+  const space = spaces().find((s) => (item.space ? s.id === item.space : s.active));
   if (!space) return;
+  if (!space.active) run("space.select", { id: space.id });
   const live = new Set(spaces().flatMap((s) => s.tabs.map((t) => t.id)));
   const tabs = Object.fromEntries(Object.entries(shared(TABS) ?? {}).filter(([id]) => live.has(id)));
   const mine = new Set(space.tabs.map((t) => t.id));
