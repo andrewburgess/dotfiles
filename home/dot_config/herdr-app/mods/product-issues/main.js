@@ -1,20 +1,24 @@
-// Open issues for one repository from its ZenHub board, limited to the pipelines
-// before `until`. Props: { repo: "owner/name" (required), until: "On Dev" }.
+// Open issues for one repository across every pipeline of its ZenHub board.
+// Props: { repo: "owner/name" (required) }.
 // Uses the ZenHub token from the `zh` CLI config and `gh` for the repo id and login.
+// A filter that matches nothing loaded falls back to GitHub (closed issues included).
 // Clicking an issue opens it in a main-view tab (mods/github-item).
 
-import { View, div } from "gpui-kit";
+import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { exec, props, theme, home, layout, window } from "herdr";
 import { openItem } from "./open-item.js";
 
-const DEFAULT_UNTIL = "On Dev";
 const ZENHUB_API = "https://api.zenhub.com/public/graphql";
 const REFRESH_MS = 5 * 60 * 1000;
 /** How soon a panel shown again after REFRESH_MS catches up. */
 const CHECK_MS = 15 * 1000;
 const PAGE = 100;
 const MAX_PAGES = 20;
+/** Typing pause before a GitHub search, so each keystroke doesn't run `gh`. */
+const SEARCH_DEBOUNCE_MS = 400;
+const SEARCH_LIMIT = 20;
+const GH_ISSUE_FIELDS = "number,title,state,updatedAt,labels,assignees";
 
 const WORKSPACES = `query($ghIds: [Int!]!) {
   repositoriesByGhId(ghIds: $ghIds) {
@@ -89,19 +93,33 @@ async function gh(args) {
   return r.stdout.trim();
 }
 
+/**
+ * Converts `gh issue view` / `gh search issues` JSON to the ZenHub issue shape the panel renders.
+ * @param i Issue with GH_ISSUE_FIELDS
+ */
+function fromGh(i) {
+  return {
+    number: i.number, title: i.title, state: i.state.toUpperCase(), updatedAt: i.updatedAt, estimate: null,
+    labels: { nodes: i.labels }, assignees: { nodes: i.assignees },
+  };
+}
+
 export default class ProductIssues extends View {
   init(_props, cx) {
     this.repo = props()?.repo || "";
-    this.until = props()?.until || DEFAULT_UNTIL;
     this.groups = [];
     this.board = null;
     this.mineOnly = true;
-    this.pipeline = null;
+    /** Pipeline names to show; empty shows every pipeline. */
+    this.pipelines = new Set();
+    this.pipeMenu = false;
     this.filter = "";
     this.loading = false;
     this.error = null;
     this.input = InputState.new({ placeholder: "Filter by title, #number, label, or assignee…" });
-    this.input.on("change", (_e, cx) => { this.filter = this.input.value(); cx.notify(); });
+    /** GitHub fallback for a filter with no loaded matches: { query, issues, loading, error }. */
+    this.remote = null;
+    this.input.on("change", (_e, cx) => { this.filter = this.input.value(); this.syncSearch(cx); cx.notify(); });
     this.refresh(cx);
     cx.timer.every(CHECK_MS, (cx) => {
       if (Date.now() - this.triedAt >= REFRESH_MS && blockShown("product-issues")) this.refresh(cx);
@@ -119,7 +137,7 @@ export default class ProductIssues extends View {
     return body.data;
   }
 
-  /** Resolves the token, login, ZenHub repo id and the pipelines to show; cached after the first success. */
+  /** Resolves the token, login, ZenHub repo id and the board's pipelines; cached after the first success. */
   async loadBoard() {
     if (!this.repo) throw new Error("Set props.repo (owner/name) on this block");
     const { token, workspace } = await zenhubConfig();
@@ -130,9 +148,7 @@ export default class ProductIssues extends View {
     const spaces = repo.workspacesConnection.nodes;
     const ws = spaces.find((w) => workspace && w.name.toLowerCase() === workspace.toLowerCase()) ?? spaces[0];
     if (!ws) throw new Error(`No ZenHub workspace contains ${this.repo}`);
-    const all = ws.pipelinesConnection.nodes;
-    const cut = all.findIndex((p) => p.name.toLowerCase() === this.until.toLowerCase());
-    this.board = { token, me, repoId: repo.id, workspace: ws.name, pipelines: cut >= 0 ? all.slice(0, cut) : all };
+    this.board = { token, me, repoId: repo.id, workspace: ws.name, pipelines: ws.pipelinesConnection.nodes };
   }
 
   async pipelineIssues(pipeline) {
@@ -164,9 +180,49 @@ export default class ProductIssues extends View {
         this.error = String(e?.message ?? e);
       } finally {
         this.loading = false;
+        this.syncSearch(cx);
         cx.notify();
       }
     });
+  }
+
+  /** Visible loaded groups, each limited to issues matching the scope and text filter. */
+  matchedGroups() {
+    return this.groups.map((g) => ({ name: g.name, issues: g.issues.filter((i) => this.matches(i)) }));
+  }
+
+  /** Starts, keeps or drops the GitHub fallback after the filter or loaded issues change. */
+  syncSearch(cx) {
+    const query = this.filter.trim();
+    const localHits = this.matchedGroups()
+      .some((g) => g.issues.length && (!this.pipelines.size || this.pipelines.has(g.name)));
+    if (!query || !this.loadedAt || localHits) {
+      this.searchTask?.cancel();
+      this.remote = null;
+      return;
+    }
+    if (this.remote?.query === query) return;
+    this.searchTask?.cancel();
+    this.remote = { query, issues: [], loading: true, error: null };
+    this.searchTask = cx.timer.after(SEARCH_DEBOUNCE_MS, (cx) => cx.spawn(async (cx) => {
+      let issues = [], error = null;
+      try {
+        const num = query.match(/^#?(\d+)$/)?.[1];
+        if (num) {
+          const r = await exec("gh", ["issue", "view", num, "-R", this.repo, "--json", GH_ISSUE_FIELDS]);
+          if (r.code === 0) issues = [fromGh(JSON.parse(r.stdout))];
+          else if (!/Could not resolve/.test(r.stderr)) throw new Error(r.stderr.trim() || "gh issue view failed");
+        } else {
+          const out = await gh(["search", "issues", "--repo", this.repo, "--limit", String(SEARCH_LIMIT), "--json", GH_ISSUE_FIELDS, "--", query]);
+          issues = JSON.parse(out).map(fromGh);
+        }
+      } catch (e) {
+        error = String(e?.message ?? e);
+      }
+      if (this.remote?.query !== query) return;
+      this.remote = { query, issues, loading: false, error };
+      cx.notify();
+    }));
   }
 
   matches(issue) {
@@ -180,12 +236,28 @@ export default class ProductIssues extends View {
       || logins.some((l) => l.toLowerCase().includes(f));
   }
 
-  chip(t, id, label, on, action) {
-    return div().id(id).px(9).h(26).flex().flex_none().items_center().rounded(7)
-      .text_size(13).text_color(on ? t.accent_foreground : t.muted).bg(on ? t.accent : t.raised)
-      .hover((s) => s.bg(on ? t.accent : t.hover))
-      .on_click((_e, cx) => { action(); cx.notify(); })
+  segment(t, id, label, on, action) {
+    return div().id(id).px(9).h(22).flex().items_center().rounded(5)
+      .text_size(13).text_color(on ? t.foreground : t.muted).when(on, (el) => el.bg(t.surface))
+      .hover((s) => s.text_color(t.foreground))
+      .on_click((_e, cx) => { action(); this.syncSearch(cx); cx.notify(); })
       .child(label);
+  }
+
+  pipelineLabel() {
+    if (!this.pipelines.size) return "All pipelines";
+    if (this.pipelines.size === 1) return [...this.pipelines][0];
+    return `${this.pipelines.size} pipelines`;
+  }
+
+  pipelineOption(t, id, label, count, on, action) {
+    return h_flex().id(id).px(8).h(28).gap(8).items_center().rounded(6).text_size(13)
+      .hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => { action(); this.syncSearch(cx); cx.notify(); })
+      .child(div().size(14).flex_none().flex().items_center().justify_center()
+        .when(on, (el) => el.child(svg("mods/product-issues/check.svg").size(14).text_color(t.accent))))
+      .child(div().flex_1().min_w(0).truncate().text_color(on ? t.foreground : t.muted).child(label))
+      .child(div().flex_none().text_color(t.dim).child(String(count)));
   }
 
   renderIssue(t, issue) {
@@ -197,6 +269,8 @@ export default class ProductIssues extends View {
       .child(h_flex().gap(8).items_start()
         .child(div().flex_none().w(56).whitespace_nowrap().text_color(t.dim).child(`#${issue.number}`))
         .child(div().flex_1().min_w(0).text_color(t.foreground).child(issue.title))
+        .when(issue.state === "CLOSED", (row) => row.child(div().flex_none().px(6).rounded(5)
+          .text_size(12).text_color(t.muted).bg(t.raised).child("closed")))
         .child(div().flex_none().text_size(13).text_color(t.dim).child(age(issue.updatedAt))))
       .child(h_flex().pl(64).gap(10).flex_wrap().text_size(13).text_color(t.muted)
         .child(div().text_color(logins.length ? t.muted : t.accent).child(logins.length ? "@" + logins.join(", @") : "unassigned"))
@@ -208,9 +282,8 @@ export default class ProductIssues extends View {
 
   render(cx) {
     const t = theme();
-    const groups = this.groups
-      .filter((g) => !this.pipeline || g.name === this.pipeline)
-      .map((g) => ({ name: g.name, issues: g.issues.filter((i) => this.matches(i)) }));
+    const matched = this.matchedGroups();
+    const groups = matched.filter((g) => !this.pipelines.size || this.pipelines.has(g.name));
     const shown = groups.reduce((n, g) => n + g.issues.length, 0);
     const status = this.error ? this.error
       : !this.loadedAt ? "Loading from ZenHub…"
@@ -225,13 +298,24 @@ export default class ProductIssues extends View {
             .text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
             .on_click((_e, cx) => this.refresh(cx))
             .child(this.loading ? "Refreshing…" : "Refresh")))
-        .child(h_flex().gap(5)
-          .child(this.chip(t, "scope-mine", "Mine + unassigned", this.mineOnly, () => { this.mineOnly = true; }))
-          .child(this.chip(t, "scope-all", "Everyone", !this.mineOnly, () => { this.mineOnly = false; })))
-        .child(h_flex().gap(5).flex_wrap()
-          .child(this.chip(t, "pipe-all", "All pipelines", !this.pipeline, () => { this.pipeline = null; }))
-          .children(this.groups.map((g, i) => this.chip(t, `pipe-${i}`, g.name, this.pipeline === g.name,
-            () => { this.pipeline = this.pipeline === g.name ? null : g.name; }))))
+        .child(h_flex().gap(6).items_center().justify_between()
+          .child(h_flex().p(2).gap(2).flex_none().rounded(7).bg(t.raised)
+            .child(this.segment(t, "scope-mine", "Mine + unassigned", this.mineOnly, () => { this.mineOnly = true; }))
+            .child(this.segment(t, "scope-all", "Everyone", !this.mineOnly, () => { this.mineOnly = false; })))
+          .child(h_flex().id("pipe-toggle").min_w(0).px(9).h(26).gap(6).items_center().rounded(7)
+            .border_1().border_color(this.pipeMenu ? t.accent : t.input).bg(t.background)
+            .text_size(13).text_color(this.pipelines.size ? t.foreground : t.muted)
+            .hover((s) => s.bg(t.hover))
+            .on_click((_e, cx) => { this.pipeMenu = !this.pipeMenu; cx.notify(); })
+            .child(div().min_w(0).truncate().child(this.pipelineLabel()))
+            .child(svg("mods/product-issues/chevron-down.svg").size(14).flex_none().text_color(t.dim))))
+        .when(this.pipeMenu, (el) => el.child(v_flex().p(4).gap(1).rounded(8)
+          .border_1().border_color(t.border).bg(t.popover)
+          .child(this.pipelineOption(t, "pipe-all", "All pipelines", matched.reduce((n, g) => n + g.issues.length, 0),
+            !this.pipelines.size, () => { this.pipelines.clear(); }))
+          .child(div().mx(8).my(3).h(1).bg(t.border))
+          .children(matched.map((g, i) => this.pipelineOption(t, `pipe-${i}`, g.name, g.issues.length, this.pipelines.has(g.name),
+            () => { if (!this.pipelines.delete(g.name)) this.pipelines.add(g.name); })))))
         .child(Input.new(this.input).h(32).flex_none().px(10).rounded(8).border_1().border_color(t.input)
           .bg(t.background).text_size(14).text_color(t.foreground))
         .child(div().text_size(13).text_color(this.error ? t.blocked : t.dim).child(status)))
@@ -241,7 +325,22 @@ export default class ProductIssues extends View {
             .child(div().text_size(13).font_semibold().text_color(t.muted).child(g.name))
             .child(div().text_size(13).text_color(t.dim).child(String(g.issues.length))))
           .children(g.issues.map((i) => this.renderIssue(t, i)))))
-        .when(Boolean(this.loadedAt) && !this.error && shown === 0,
-          (el) => el.child(div().p(10).text_size(13).text_color(t.dim).child("No matching issues"))));
+        .when(Boolean(this.loadedAt) && !this.error && shown === 0 && !this.remote,
+          (el) => el.child(div().p(10).text_size(13).text_color(t.dim).child("No matching issues")))
+        .when(Boolean(this.remote), (el) => el.child(this.renderRemote(t))));
+  }
+
+  renderRemote(t) {
+    const r = this.remote;
+    const note = r.loading ? "Nothing loaded matches · searching GitHub…"
+      : r.error ? r.error
+      : r.issues.length ? null
+      : "No matching issues on GitHub either";
+    return v_flex().flex_none().gap(1)
+      .child(h_flex().px(8).pt(6).pb(2).gap(6).items_center()
+        .child(div().text_size(13).font_semibold().text_color(t.muted).child("From GitHub"))
+        .when(r.issues.length > 0, (row) => row.child(div().text_size(13).text_color(t.dim).child(String(r.issues.length)))))
+      .when(Boolean(note), (el) => el.child(div().px(8).py(4).text_size(13).text_color(r.error ? t.blocked : t.dim).child(note)))
+      .children(r.issues.map((i) => this.renderIssue(t, i)));
   }
 }

@@ -3,7 +3,7 @@
 // and labels. Props: { kind: "pr" | "issue", repo: "owner/name", number, cwd?, on? };
 // `cwd` and `on` name a checkout of the repository, which Checkout needs.
 
-import { View, div, svg } from "gpui-kit";
+import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, TextView, Avatar, AvatarImage, AvatarFallback } from "gpui-base";
 import { exec, props, theme, settings, window, notify, openOverlay, appHome, focused, shared, run, spaces } from "herdr";
 import { openItem, parseItemUrl, TABS } from "./open.js";
@@ -15,6 +15,14 @@ const REFRESH_MS = 2 * 60 * 1000;
 const AVATARS = "data/github-item-avatars";
 // Avatars change rarely; a week-old copy is fetched again.
 const AVATAR_DAYS = 7;
+const IMAGES = "data/github-item-images";
+// Cached images unused this long are deleted; attachments never change, so one needed again is
+// just downloaded again.
+const IMAGE_DAYS = 7;
+// Widest an embedded image shows (logical px) when its Markdown gives no width.
+const IMAGE_MAX = 720;
+/** `<img … src="…">` (match 1) or `![alt](url)` (match 2) in a comment body. */
+const IMAGE_RE = /<img\b[^>]*?\bsrc=["']([^"']+)["'][^>]*>|!\[[^\]]*\]\(\s*<?(https?:\/\/[^\s)>]+)>?(?:\s+"[^"]*")?\s*\)/gi;
 // Below this width (logical px) the sidebar goes under the timeline.
 const NARROW = 860;
 // Widest the content gets (logical px): leaves the timeline about 900 px, roughly 110
@@ -95,6 +103,31 @@ while [ $# -ge 2 ]; do
 done
 ls "$dir"`;
 
+// Prunes images unused for $2 days (when given), then downloads embedded images not cached yet,
+// touching cached ones so pruning keeps them; prints the cache's file names when done. Private
+// repositories' attachments need the gh token, so github.com gets it; curl drops the header on
+// the redirect to GitHub's storage host.
+const FETCH_IMAGES = `dir="$1" days="$2"; shift 2; mkdir -p "$dir"; tok=""
+[ -n "$days" ] && find "$dir" -type f -mtime +"$days" -delete
+while [ $# -ge 2 ]; do
+  key="$1" url="$2"; shift 2
+  hit=$(ls "$dir/$key".* 2>/dev/null | head -1)
+  if [ -n "$hit" ]; then touch "$hit"; continue; fi
+  tmp="$dir/.$key.tmp"
+  case "$url" in
+    https://github.com/*)
+      [ -n "$tok" ] || tok=$(gh auth token 2>/dev/null)
+      curl -sfL --max-time 30 -H "Authorization: token $tok" "$url" -o "$tmp" ;;
+    *) curl -sfL --max-time 30 "$url" -o "$tmp" ;;
+  esac
+  if [ $? -eq 0 ]; then
+    case "$(file -b --mime-type "$tmp")" in image/png) ext=png ;; image/jpeg) ext=jpg ;; image/gif) ext=gif ;; image/webp) ext=webp ;; *) ext= ;; esac
+    [ -n "$ext" ] && mv "$tmp" "$dir/$key.$ext"
+  fi
+  rm -f "$tmp"
+done
+ls "$dir"`;
+
 const MERGE_STATE = {
   BLOCKED: "Merging is blocked",
   BEHIND: "This branch is behind its base branch",
@@ -110,6 +143,29 @@ const REVIEW = {
 
 // Avatar cache key to its path under the app folder; module-wide, so every tab shares it.
 const avatarFiles = new Map();
+// Embedded image cache key to its path under the app folder, the keys already fetched (or
+// failed) this session, so a broken image isn't retried on every refresh, and those in flight.
+const imageFiles = new Map();
+const imageTried = new Set();
+const imagePending = new Set();
+// The cache is pruned on the first fetch after the module loads, before anything is read from it.
+let imagesPruned = false;
+
+/**
+ * Cache file name for an image URL: two 32-bit FNV-1a hashes, hex.
+ * @param url Image URL from a comment body
+ */
+function imageKey(url) {
+  const fnv = (seed) => {
+    let h = seed;
+    for (let i = 0; i < url.length; i++) h = Math.imul(h ^ url.charCodeAt(i), 16777619);
+    return (h >>> 0).toString(16).padStart(8, "0");
+  };
+  return fnv(2166136261) + fnv(0x811c9dc5 ^ 0x5bd1e995);
+}
+
+/** Every image URL embedded in a Markdown body. */
+const imageUrls = (text) => [...String(text ?? "").matchAll(IMAGE_RE)].map((m) => m[1] ?? m[2]).filter((u) => /^https?:\/\//.test(u));
 
 /**
  * How long ago an ISO timestamp was, in GitHub's words ("3 hours ago").
@@ -222,6 +278,7 @@ export default class GithubItem extends View {
         this.data = data;
         this.error = null;
         this.loadAvatars(data, cx);
+        this.loadImages(data, cx);
       } catch (e) {
         this.error = String(e?.message ?? e);
       } finally {
@@ -248,6 +305,25 @@ export default class GithubItem extends View {
         const m = /^([^.][^/]*)\.(png|jpg|gif)$/.exec(file.trim());
         if (m) avatarFiles.set(m[1], `${AVATARS}/${file.trim()}`);
       }
+      cx.notify();
+    });
+  }
+
+  /** Fetches images embedded in the description and comments into the app folder, where `image()` can read them. */
+  loadImages(data, cx) {
+    const urls = [data.body, ...(data.timelineItems?.nodes ?? []).map((n) => n?.body)].flatMap(imageUrls);
+    const missing = [...new Map(urls.map((u) => [imageKey(u), u]))].filter(([k]) => !imageFiles.has(k) && !imageTried.has(k));
+    if (!missing.length && imagesPruned) return;
+    const prune = imagesPruned ? "" : String(IMAGE_DAYS);
+    imagesPruned = true;
+    for (const [k] of missing) { imageTried.add(k); imagePending.add(k); }
+    cx.spawn(async (cx) => {
+      const r = await exec("sh", ["-c", FETCH_IMAGES, "images", `${appHome()}/${IMAGES}`, prune, ...missing.flat()], { timeout: 120000 }).catch(() => null);
+      for (const file of r?.stdout.split("\n") ?? []) {
+        const m = /^([0-9a-f]{16})\.(png|jpg|gif|webp)$/.exec(file.trim());
+        if (m) imageFiles.set(m[1], `${IMAGES}/${file.trim()}`);
+      }
+      for (const [k] of missing) imagePending.delete(k);
       cx.notify();
     });
   }
@@ -311,6 +387,32 @@ export default class GithubItem extends View {
       .child(TextView.markdown(id, text).selectable(true).on_link_click((url) => this.link(url)));
   }
 
+  /** A comment body: Markdown with its images drawn natively, since TextView doesn't render images. */
+  body(t, id, text) {
+    const matches = [...text.matchAll(IMAGE_RE)];
+    if (!matches.length) return this.markdown(t, id, text);
+    const parts = [];
+    let at = 0;
+    matches.forEach((m, n) => {
+      const before = text.slice(at, m.index);
+      if (before.trim()) parts.push(this.markdown(t, `${id}-${n}`, before));
+      at = m.index + m[0].length;
+      const url = m[1] ?? m[2];
+      const width = Number(/\bwidth=["']?(\d+)/i.exec(m[0])?.[1]) || IMAGE_MAX;
+      const key = imageKey(url), path = imageFiles.get(key);
+      const failed = !path && imageTried.has(key) && !imagePending.has(key);
+      parts.push(path
+        ? div().id(`${id}-img${n}`).flex_none().cursor_pointer().on_click(() => exec("open", [`${appHome()}/${path}`]))
+          .child(image(path).max_w(width))
+        : div().id(`${id}-img${n}`).flex_none().text_size(13).text_color(t.dim)
+          .when(failed, (el) => el.cursor_pointer().text_color(t.blue).on_click(() => this.link(url)))
+          .child(failed ? "Image couldn't load · open in browser" : "Loading image…"));
+    });
+    const rest = text.slice(at);
+    if (rest.trim()) parts.push(this.markdown(t, `${id}-end`, rest));
+    return v_flex().w_full().min_w(0).gap(8).children(parts);
+  }
+
   button(t, id, label, action, { primary = false, icon = null, disabled = false } = {}) {
     return h_flex().id(id).h(32).px(14).gap(7).flex_none().items_center().rounded(6).text_size(13.5).font_medium()
       .border(1).border_color(primary ? t.blue : t.border).bg(primary ? t.blue : t.background)
@@ -350,7 +452,7 @@ export default class GithubItem extends View {
         .when(Boolean(mark), (el) => el.child(mark))
         .child(div().text_color(t.muted).child(verb))
         .child(div().id(`${id}-at`).text_color(t.dim).when(Boolean(url), (el) => el.cursor_pointer().hover((s) => s.text_color(t.blue)).on_click(() => this.link(url))).child(ago(at))))
-      .when(Boolean(body?.trim()), (el) => el.child(div().px(16).py(12).child(this.markdown(t, `${id}-body`, body))));
+      .when(Boolean(body?.trim()), (el) => el.child(div().px(16).py(12).child(this.body(t, `${id}-body`, body))));
   }
 
   /** A one-line timeline entry: avatar, a Markdown sentence, and when. */
