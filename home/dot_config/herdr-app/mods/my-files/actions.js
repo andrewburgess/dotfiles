@@ -2,9 +2,10 @@ import { exec, run, notify, agents, panes, focused, openOverlay } from "herdr";
 
 /**
  * A file or folder the menu and viewer act on.
- * @typedef {{ root: string, path: string, dir: boolean, on: string | null, top: string | null }} Target
+ * @typedef {{ root: string, path: string, dir: boolean, on: string | null, top: string | null, status?: string, agent?: string | null }} Target
  * `root` is the folder the panel shows, `path` is relative to it, `top` is its git checkout (if any)
- * and `on` is the machine (null here).
+ * and `on` is the machine (null here). The Review mod opens this menu too and adds `status` (a git
+ * change letter; "D" means deleted) and `agent` (the address "Reference in Chat" prefers).
  */
 
 /** @param {Target} target @returns {string} The absolute path. */
@@ -37,12 +38,14 @@ export async function copyText(text) {
 }
 
 /**
- * The agent a reference goes to: the focused agent in this space, else an idle one, else the first.
+ * The agent a reference goes to: the preferred one, else the focused agent in this space, else an
+ * idle one, else the first.
+ * @param {string | null} [preferred] Agent address to use when it is in this space
  * @returns {import("herdr").AgentInfo | null}
  */
-export function pickAgent() {
+export function pickAgent(preferred = null) {
   const space = focused()?.space, list = agents().filter((a) => a.space === space);
-  return list.find((a) => a.focused) ?? list.find((a) => a.status === "idle") ?? list[0] ?? null;
+  return list.find((a) => a.address === preferred) ?? list.find((a) => a.focused) ?? list.find((a) => a.status === "idle") ?? list[0] ?? null;
 }
 
 /** @param {string} title @param {string} [body] */
@@ -101,7 +104,7 @@ export async function openDefault(target) {
  * @param {import("gpui-kit").AsyncContext} cx A task's context, for the wait before restoring
  */
 export async function referenceInChat(target, cx) {
-  const agent = pickAgent();
+  const agent = pickAgent(target.agent);
   if (!agent) return fail("No agent in this space", "Start one, then try again.");
   const cwd = panes().find((p) => p.pane === agent.pane)?.cwd ?? target.root;
   const text = `@${relative(cwd, absolute(target))} `;
@@ -119,22 +122,27 @@ export async function referenceInChat(target, cx) {
 
 /**
  * Menu items for a target: [label, icon, action]. Items that only work on this computer are
- * left out for another machine's space.
+ * left out for another machine's space, and a deleted file only offers copying its path.
  * @param {Target} target
  * @returns {[string, string, string][]}
  */
 export function menuItems(target) {
-  const local = !target.on;
+  const local = !target.on, exists = target.status !== "D";
   return [
-    ...(local ? [["Open in VS Code", "code", "code"]] : []),
-    ["Open in Terminal", "terminal", "terminal"],
-    ["Reference in Chat", "at-sign", "chat"],
-    ["-", "", ""],
+    ...(exists && !target.dir ? [["View File", "eye", "view"]] : []),
+    ...(exists && local ? [["Open in VS Code", "code", "code"]] : []),
+    ...(exists ? [["Open in Terminal", "terminal", "terminal"], ["Reference in Chat", "at-sign", "chat"], ["-", "", ""]] : []),
     ["Copy Path", "copy", "copy"],
     ["Copy Relative Path", "link", "copy-relative"],
-    ...(local ? [["-", "", ""], ["Reveal in Finder", "search", "reveal"], ["Open with Default App", "external-link", "default"]] : []),
+    ...(exists && local ? [["-", "", ""], ["Reveal in Finder", "search", "reveal"], ["Open with Default App", "external-link", "default"]] : []),
   ];
 }
+
+/** @param {[string, string, string][]} items @returns {number} The menu's height in px */
+export const menuHeight = (items) => {
+  const lines = items.filter((it) => it[0] === "-").length;
+  return 10 + (items.length - lines) * 30 + lines * 9;
+};
 
 /**
  * Runs a menu or viewer action by its id.
@@ -144,6 +152,7 @@ export function menuItems(target) {
  */
 export async function act(id, target, cx) {
   switch (id) {
+    case "view": return openViewer(target);
     case "code": return openInCode(target);
     case "terminal": return openInTerminal(target);
     case "chat": return referenceInChat(target, cx);
@@ -159,8 +168,7 @@ export async function act(id, target, cx) {
  * @param {Target} target
  */
 export function openMenu(target) {
-  const items = menuItems(target), lines = items.filter((it) => it[0] === "-").length;
-  openOverlay({ mod: "my-files", kind: "popup", at: "pointer", width: 250, height: 10 + (items.length - lines) * 30 + lines * 9, props: { menu: target } });
+  openOverlay({ mod: "my-files", kind: "popup", at: "pointer", width: 250, height: menuHeight(menuItems(target)), props: { menu: target } });
 }
 
 /**

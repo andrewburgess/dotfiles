@@ -1,7 +1,7 @@
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { props, closeOverlay, theme } from "herdr";
-import { menuItems, act } from "./actions.js";
+import { menuItems, menuHeight, act } from "./actions.js";
 
 /** The row context menu, drawn when this mod is opened as a popup with props { menu: Target }. */
 export class FileMenu {
@@ -34,7 +34,8 @@ export class FileMenu {
   /** @param {import("gpui-kit").Context} _cx */
   render(_cx) {
     const t = theme();
-    return v_flex().id("my-files-menu").track_focus(this.handle).w_full().min_h(0).p(5).bg(t.popover).text_size(14)
+    // Other mods open this menu without knowing its items, so it sets its own height.
+    return v_flex().id("my-files-menu").track_focus(this.handle).w_full().h(menuHeight(this.items)).min_h(0).p(5).bg(t.popover).text_size(14)
       .on_key_down((e, cx) => {
         if (e.key === "down") this.move(1);
         else if (e.key === "up") this.move(-1);
