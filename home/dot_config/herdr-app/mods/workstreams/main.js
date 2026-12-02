@@ -1,6 +1,7 @@
 // The sidebar by unit of work, in two roles. The list (the default) has home spaces, workstreams
 // (~/.herdr/streams/<key>/stream.json, made by the workstreams skill's herdr-stream) and every other
-// checkout at one level, with a line under a row for each agent open in its spaces. Clicking
+// checkout at one level, with a line under a row for each agent open in its spaces, or (Your turn)
+// the same rows grouped by what they need from you, plus worktrees ready to clean up. Clicking
 // a row shows its space and stores the row in `shared` for the detail role (props { role: "detail" }),
 // which has the branches, ahead/behind, every agent and the actions.
 
@@ -15,6 +16,16 @@ const STREAMS = () => `${home()}/.herdr/streams`;
 const SELECTED = "workstreams.selected";
 /** Shared: folder to "home" or "checkout", for spaces someone moved; it beats the defaults in `section`. */
 const PLACES = "workstreams.places";
+/** Shared: agent address to when its turn became yours. It holds until the agent works again or its tab is settled. */
+const TURN = "workstreams.turn";
+/** Shared: worktrees whose branch is gone from the remote, from the list's scan. */
+const CLEANUP = "workstreams.cleanup";
+/** Shared: `<path>|<branch>` of finished worktrees someone chose to keep. */
+const KEPT = "workstreams.kept";
+// A gone upstream shows up only after a fetch, and nothing waits on it: this often is plenty for one
+// `git status` per worktree.
+const SCAN = 10 * 60000;
+const WORKTREES = () => `${home()}/.herdr/worktrees`;
 // Changes made outside Herdr (an editor's save, a commit in another app): looked for this
 // often, in repos on screen, while the window is in front.
 const FALLBACK = 60000;
@@ -24,7 +35,6 @@ const AT_ONCE = 6;
 // Git's own churn under .git that moves no branch or count. Git LFS writes lfs/tmp whenever
 // another panel's `git status` runs its filter, so reacting to it would loop.
 const CHURN = /^\/?(objects|logs|lfs)(\/|$)/;
-const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
 const RAIL_CELL = 32;
 
 function find(node, id) {
@@ -157,15 +167,32 @@ function model(streams, info, sp, ps) {
   }
   const checkouts = [...groups.values()].flatMap((g) => g.sort((x, y) => Number(Boolean(x.g?.linked)) - Number(Boolean(y.g?.linked))));
   const tabs = new Map(sp.flatMap((s) => s.tabs.map((t) => [t.id, t])));
+  const turns = shared(TURN) ?? {};
   for (const a of agents()) {
     const r = rowOf.get(a.space);
-    if (r) r.agents.push({ ...a, label: agentLabel(a, tabs.get(a.tab)), changedAt: tabs.get(a.tab)?.changed_at ?? null });
+    const tab = tabs.get(a.tab);
+    if (r) r.agents.push({ ...a, label: agentLabel(a, tab), changedAt: tab?.changed_at ?? null, turn: turns[a.address] ?? null, settled: Boolean(tab?.settled) });
   }
   return { homes: loose.filter((x) => x.kind === "home"), streams: wsRows, checkouts, rowOf, keyOf, repoOf };
 }
 
-/** Most urgent agent in a row, or null. */
-const topAgent = (row) => row.agents.reduce((best, a) => ((RANK[a.status] ?? 0) > (RANK[best?.status] ?? 0) ? a : best), null);
+/** An agent waits on you: it's blocked, or it finished a turn you haven't answered or parked. */
+const waiting = (a) => a.status === "blocked" || Boolean(a.turn);
+
+/** A row's group on the Your turn view. */
+function lane(row) {
+  if (row.agents.some(waiting)) return "turn";
+  if (row.agents.some((a) => a.status === "working")) return "working";
+  if (row.agents.some((a) => a.settled)) return "parked";
+  return "idle";
+}
+
+/** When a row's longest-waiting agent started waiting. */
+const waitedSince = (row) => Math.min(...row.agents.filter(waiting).map((a) => a.turn ?? a.changedAt ?? Date.now()));
+
+const kept = () => shared(KEPT) ?? {};
+/** Finished worktrees nobody chose to keep. */
+const toClean = () => (shared(CLEANUP) ?? []).filter((it) => !kept()[`${it.path}|${it.branch}`]);
 
 // Both runs, finished: a place isn't done while one of its runs still holds a slot.
 async function both(a, b) {
@@ -260,12 +287,19 @@ class Git {
         exec("git", ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"], { cwd, on }),
       );
       const [ahead, behind] = counts.code === 0 ? counts.stdout.trim().split(/\s+/).map(Number) : [0, 0];
+      // An upstream that's set but missing was deleted on the remote, usually after a merge.
+      let gone = false;
+      if (counts.code !== 0 && branch.code === 0) {
+        const up = await exec("git", ["for-each-ref", "--format=%(upstream)", branch.stdout.trim()], { cwd, on });
+        gone = up.code === 0 && up.stdout.trim() !== "";
+      }
       this.info[key] = {
         name: repoName(repo),
         branch: branch.code === 0 ? branch.stdout.trim().replace(/^refs\/heads\//, "") : "(detached)",
         ahead,
         behind,
         upstream: counts.code === 0,
+        gone,
         repo: placeKey(on, repo),
         linked: repo !== `${dir}/.git`,
       };
@@ -299,20 +333,27 @@ class Git {
   }
 }
 
-// A status at a row's or line's end: a spinner while working, a dot and how long it's waited
-// when it needs you or finished; idle shows only where `idle` asks (the detail's agent list).
+// A status at a line's end: a spinner while working, a dot and how long it's waited while it waits
+// on you, and a ring for idle where `idle` asks.
 function mark(t, a, idle = false) {
   const none = div().flex_none();
   if (!a) return none;
   if (a.status === "working") return svg("mods/workspace-chrome/spinner.svg").size(12).mx(1).flex_none().text_color(t.working).spin(900);
-  if (a.status === "blocked" || a.status === "done") {
-    const age = a.changedAt ? duration(Date.now() - a.changedAt) : null;
-    return h_flex().flex_none().gap(5).items_center().text_size(11).text_color(t[a.status])
+  if (waiting(a)) {
+    const color = a.status === "blocked" ? t.blocked : t.done;
+    const since = a.turn ?? a.changedAt;
+    const age = since ? duration(Date.now() - since) : null;
+    return h_flex().flex_none().gap(5).items_center().text_size(11).text_color(color)
       .when(Boolean(age), (el) => el.child(age))
-      .child(div().size(7).rounded(4).bg(t[a.status]));
+      .child(div().size(7).rounded(4).bg(color));
   }
   return idle ? div().size(7).mx(3).flex_none().rounded(4).border(1.5).border_color(t.idle ?? t.dim) : none;
 }
+
+// Upkeep at the bottom of the detail: plain text, red on hover when it closes or archives something.
+const quiet = (t, id, label, action, opts = {}) => div().id(id).flex_none().text_size(12).text_color(t.dim).cursor_pointer()
+  .hover((s) => s.text_color(opts.danger ? t.blocked : t.foreground))
+  .on_click((_e, cx) => { cx.stop_propagation(); action(cx); }).child(label);
 
 const button = (t, id, label, action, opts = {}) => h_flex().id(id).h(26).px(10).flex_none().items_center().rounded(6)
   .border_1().border_color(opts.danger ? t.blocked : t.input).bg(t.raised).text_size(12)
@@ -329,6 +370,7 @@ export default class Workstreams extends View {
     this.busy = {}; // pane -> an agent working or a program in front of its shell
     this.scroll = ScrollHandle.new();
     try { this.last = JSON.parse(localStorage.getItem("last") ?? "{}") ?? {}; } catch { this.last = {}; }
+    try { this.mode = localStorage.getItem("mode") === "turn" ? "turn" : "tree"; } catch { this.mode = "tree"; }
     if (!checking()) exec("mkdir", ["-p", STREAMS()]).catch(() => {});
     this.loadStreams(cx);
     this.watchStreams(cx);
@@ -441,9 +483,99 @@ export default class Workstreams extends View {
     }
     this.busy = busy;
     this.git.tick(this.wanted(m), finished, cx);
-    if (this.detail) this.followNotes(narrow() ? null : this.selectedRow(m), cx);
-    if (!this.detail && this.order(m, sp)) cx.notify();
+    if (this.detail) return this.followNotes(narrow() ? null : this.selectedRow(m), cx);
+    this.trackTurns(sp);
+    if (window()?.active && Date.now() - (this.scannedAt ?? 0) > SCAN) this.scanCleanup(cx);
+    if (this.order(m, sp)) cx.notify();
   }
+
+  /**
+   * Keeps TURN: an agent's turn becomes yours when it stops working or needs you, and stays yours
+   * after you look, until it works again or its tab is settled.
+   */
+  trackTurns(sp) {
+    const tabs = new Map(sp.flatMap((s) => s.tabs.map((x) => [x.id, x])));
+    const was = this.statusOf ?? {};
+    const prev = shared(TURN) ?? {};
+    const next = {}, now = {};
+    for (const a of agents()) {
+      now[a.address] = a.status;
+      const tab = tabs.get(a.tab);
+      if (a.status === "working" || tab?.settled) continue;
+      const fresh = a.status === "blocked" || a.status === "done" || was[a.address] === "working";
+      const since = prev[a.address] ?? (fresh ? (a.status === "done" && tab?.changed_at) || Date.now() : null);
+      if (since) next[a.address] = since;
+    }
+    this.statusOf = now;
+    if (JSON.stringify(next) !== JSON.stringify(prev)) setShared(TURN, next);
+  }
+
+  /** Looks through every worktree for ones whose branch is gone from the remote, into CLEANUP. */
+  scanCleanup(cx) {
+    if (this.detail || this.scanning || checking()) return;
+    this.scanning = true;
+    this.scannedAt = Date.now();
+    cx.spawn(async () => {
+      try {
+        const paths = new Set(this.streams.flatMap((s) => s.worktrees.map((w) => w.path)));
+        const r = await exec("find", [WORKTREES(), "-mindepth", "2", "-maxdepth", "2", "-type", "d"]).catch(() => null);
+        if (r?.code === 0) for (const p of r.stdout.split("\n").filter(Boolean)) paths.add(trim(p));
+        const found = [];
+        for (const path of paths) {
+          const it = await this.finished(path);
+          if (it) found.push({ ...it, stream: this.streams.find((s) => s.worktrees.some((w) => w.path === path))?.key ?? null });
+        }
+        found.sort((x, y) => x.repo.localeCompare(y.repo) || x.branch.localeCompare(y.branch));
+        if (JSON.stringify(found) !== JSON.stringify(shared(CLEANUP) ?? [])) setShared(CLEANUP, found);
+      } finally {
+        this.scanning = false;
+      }
+    });
+  }
+
+  /** A linked worktree whose branch's upstream is set but gone, or null. */
+  async finished(path) {
+    try {
+      // No optional locks: a status here shouldn't rewrite the index and wake the git watches.
+      const st = await exec("git", ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "--untracked-files=normal"], { cwd: path });
+      if (st.code !== 0) return null;
+      const lines = st.stdout.split("\n");
+      const head = lines.find((l) => l.startsWith("# branch.head "))?.slice(14);
+      const up = lines.find((l) => l.startsWith("# branch.upstream "))?.slice(18);
+      // `branch.ab` is missing exactly when the upstream is set but its ref isn't there.
+      if (!head || head === "(detached)" || !up || lines.some((l) => l.startsWith("# branch.ab "))) return null;
+      const [common, list] = await both(
+        exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd: path }),
+        exec("git", ["worktree", "list", "--porcelain"], { cwd: path }),
+      );
+      const main = list.stdout.split("\n")[0]?.replace(/^worktree /, "");
+      if (common.code !== 0 || !main || trim(main) === path) return null;
+      return { path, branch: head, repo: repoName(common.stdout.trim()), main, dirty: lines.some((l) => l && !l.startsWith("#")) };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Closes the worktree's spaces, takes it out of its workstream and runs `git worktree remove`,
+   * which refuses a worktree with changes. The branch stays.
+   */
+  async removeWorktree(it) {
+    const fail = (body) => notify({ title: `Couldn't remove ${it.repo} ${it.branch}`, body, level: "error" });
+    const st = await exec("git", ["status", "--porcelain", "--untracked-files=normal"], { cwd: it.path }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+    if (st.code !== 0) return fail(st.stderr || "git status failed.");
+    if (st.stdout.trim()) return fail("It has uncommitted or untracked files.");
+    const ps = panes();
+    for (const s of spaces()) {
+      if (!s.machine && (inside(trim(s.folder), it.path) || inside(trim(place(s, ps)), it.path))) run("space.close", { id: s.id, confirmed: true });
+    }
+    if (it.stream && await this.stream(["detach", it.stream, "--path", it.path]) === null) return;
+    const r = await exec("git", ["worktree", "remove", it.path], { cwd: it.main });
+    if (r.code !== 0) return fail(r.stderr.trim() || "git worktree remove failed.");
+    setShared(CLEANUP, (shared(CLEANUP) ?? []).filter((x) => x.path !== it.path));
+    notify({ title: `Removed ${it.repo} ${it.branch}`, body: "The worktree is gone; the branch stays.", level: "success", timeout: 4000 });
+  }
+
 
   /** Places whose git this copy shows: the list's checkouts and homes, or the detail's row. */
   wanted(m) {
@@ -524,19 +656,45 @@ export default class Workstreams extends View {
       if (activeRow && shared(SELECTED) !== activeRow.id) setShared(SELECTED, activeRow.id);
     }
     const selected = shared(SELECTED) ?? activeRow?.id;
-    const collapsed = narrow();
-    if (collapsed) {
-      const all = [...m.homes, ...m.streams, ...m.checkouts];
+    const all = [...m.homes, ...m.streams, ...m.checkouts];
+    if (narrow()) {
       return v_flex().size_full().min_h(0).bg(t.chrome).pt(6)
         .child(v_flex().id("ws-rail").flex_1().min_h(0).gap(2).overflow_y_scrollbar().children(all.map((r, i) => this.cell(r, i, t, selected))));
     }
     const sec = (id, label, extra = null) => h_flex().id(id).h(30).flex_none().pl(8).pr(2).pt(6).items_center().justify_between()
       .text_size(11.5).text_color(t.dim).child(label).when(Boolean(extra), (el) => el.child(extra));
+    const waitingRows = all.filter((r) => lane(r) === "turn").length;
+    const rows = this.mode === "turn" ? this.laneRows(all, t, selected, sec) : this.treeRows(m, t, selected, sec);
+    return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13)
+      .child(this.modeSwitch(t, waitingRows))
+      .child(v_flex().id("ws-list").flex_1().min_h(0).px(8).pb(14).overflow_y_scrollbar().mode("always").track_scroll(this.scroll).children(rows));
+  }
+
+  modeSwitch(t, waitingRows) {
+    const opt = (key, label, count) => h_flex().id(`mode-${key}`).flex_1().h(22).gap(5).justify_center().items_center().rounded(5)
+      .text_size(11.5).cursor_pointer()
+      .when(this.mode === key, (el) => el.bg(t.raised).text_color(t.foreground))
+      .when(this.mode !== key, (el) => el.text_color(t.dim).hover((s) => s.text_color(t.foreground)))
+      .on_click((_e, cx) => {
+        this.mode = key;
+        try { localStorage.setItem("mode", key); } catch {}
+        cx.notify();
+      })
+      .child(label)
+      .when(count > 0, (el) => el.child(div().text_color(t.done).child(String(count))));
+    return h_flex().flex_none().mx(16).mt(2).mb(2).p(2).rounded(7).bg(t.hover)
+      .child(opt("tree", "Tree", 0))
+      .child(opt("turn", "Your turn", waitingRows));
+  }
+
+  treeRows(m, t, selected, sec) {
     const plus = div().id("ws-new").size(24).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim)
       .tooltip("New workstream").hover((s) => s.bg(t.hover).text_color(t.foreground))
       .on_click(() => openOverlay({ mod: "workstreams", kind: "dialog", width: 440, height: 330, props: { newStream: true } }))
       .child(svg("mods/workspace-chrome/plus.svg").size(14));
-    const rows = [
+    const clean = toClean();
+    const on = selected === "cleanup";
+    return [
       ...(m.homes.length ? [sec("sec-home", "Home"), ...m.homes.flatMap((r) => this.plainRow(r, t, selected))] : []),
       sec("sec-ws", "Workstreams", plus),
       ...(m.streams.length ? m.streams.map((r) => this.wsRow(r, t, selected)) : [div().px(8).pb(6).text_size(12).text_color(t.dim).child("None yet. Start one with + or the workstreams skill.")]),
@@ -549,9 +707,38 @@ export default class Workstreams extends View {
           if (folder) run("space.new", { folder });
         }))
         .child("+ Open repo…"),
+      ...(clean.length ? [
+        sec("sec-clean", "Clean up"),
+        h_flex().id("row-cleanup").h(28).flex_none().px(8).gap(8).items_center().justify_between().rounded(7).cursor_pointer()
+          .when(on, (el) => el.bg(t.selected))
+          .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
+          .on_click((_e, cx) => { setShared(SELECTED, "cleanup"); this.scanCleanup(cx); })
+          .child(div().text_color(t.foreground).child("Finished worktrees"))
+          .child(div().text_size(11.5).text_color(t.dim).child(String(clean.length))),
+      ] : []),
     ];
-    return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13)
-      .child(v_flex().id("ws-list").flex_1().min_h(0).px(8).pb(14).overflow_y_scrollbar().mode("always").track_scroll(this.scroll).children(rows));
+  }
+
+  // Your turn view: rows by what they need from you, the longest waiting first. Idle rows fold away.
+  laneRows(all, t, selected, sec) {
+    const by = { turn: [], working: [], parked: [], idle: [] };
+    for (const r of all) by[lane(r)].push(r);
+    by.turn.sort((x, y) => waitedSince(x) - waitedSince(y));
+    const one = (r) => (r.kind === "ws" ? [this.wsRow(r, t, selected)] : this.plainRow(r, t, selected));
+    const count = (n) => div().pr(6).text_size(11.5).text_color(t.dim).child(String(n));
+    const none = (text) => div().px(8).pb(6).text_size(12).text_color(t.dim).child(text);
+    const fold = h_flex().id("lane-idle-fold").gap(6).pr(6).items_center().cursor_pointer().text_size(11.5).text_color(t.dim)
+      .hover((s) => s.text_color(t.foreground))
+      .on_click((_e, cx) => { this.idleOpen = !this.idleOpen; cx.notify(); })
+      .child(String(by.idle.length)).child(this.idleOpen ? "Hide" : "Show");
+    return [
+      sec("lane-turn", "Your turn", count(by.turn.length)),
+      ...(by.turn.length ? by.turn.flatMap(one) : [none("Nothing waiting on you.")]),
+      sec("lane-working", "Working", count(by.working.length)),
+      ...(by.working.length ? by.working.flatMap(one) : [none("Nothing running.")]),
+      ...(by.parked.length ? [sec("lane-parked", "Parked", count(by.parked.length)), ...by.parked.flatMap(one)] : []),
+      ...(by.idle.length ? [sec("lane-idle", "Idle", fold), ...(this.idleOpen ? by.idle.flatMap(one) : [])] : []),
+    ];
   }
 
   // Avatars elsewhere (the space picker) still read a color per space.
@@ -595,7 +782,7 @@ export default class Workstreams extends View {
         .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
         .on_click(() => run("pane.focus", { pane: a.pane }))
         .when(Boolean(who), (el) => el.child(div().flex_none().text_color(t.dim).child(who)))
-        .child(div().flex_1().min_w(0).truncate().text_color(a.focused || a.status === "blocked" || a.status === "done" ? t.foreground : t.muted).child(a.label))
+        .child(div().flex_1().min_w(0).truncate().text_color(a.focused || waiting(a) ? t.foreground : t.muted).child(a.label))
         .child(mark(t, a, true));
     });
   }
@@ -611,7 +798,7 @@ export default class Workstreams extends View {
     const st = row.stream;
     const open = row.spaces.length > 0;
     const on = selected === row.id;
-    return v_flex().flex_none().py(3).border_b(1).border_color(t.border)
+    return v_flex().flex_none().py(3).border_b(1).border_color(t.border).when(lane(row) === "parked", (el) => el.opacity(0.6))
       .child(this.group(on, t, this.rowShell(`row-${row.id}`, on, t, row)
         .tooltip(`${st.issue ? `#${st.issue.number} ` : ""}${st.title}`)
         .when(Boolean(st.issue), (el) => el.child(div().flex_none().text_size(11.5).text_color(t.dim).child(String(st.issue.number))))
@@ -631,15 +818,15 @@ export default class Workstreams extends View {
       .child(h_flex().flex_1().min_w(0).gap(7).items_center()
         .child(div().flex_none().max_w(160).truncate().text_color(t.foreground).child(name))
         .when(Boolean(branch), (el) => el.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(branch)))),
-    this.agentLines(row, t, on))];
+    this.agentLines(row, t, on)).when(lane(row) === "parked", (el) => el.opacity(0.6))];
   }
 
   // A rail cell: a workstream's issue number, else the row's place in the list, and a dot when an agent needs you.
   cell(row, i, t, selected) {
-    const top = topAgent(row);
     const st = row.stream;
     const text = st?.issue ? String(st.issue.number) : String(i + 1);
-    const loud = top?.status === "blocked" || top?.status === "done";
+    const loud = row.agents.some(waiting);
+    const color = row.agents.some((a) => a.status === "blocked") ? t.blocked : t.done;
     return h_flex().flex_none().justify_center().child(h_flex().id(`cell-${row.id}`).relative().w(RAIL_CELL + 8).h(24).rounded(6)
       .justify_center().items_center().text_size(10.5).cursor_pointer()
       .when(selected === row.id, (el) => el.bg(t.selected))
@@ -647,7 +834,7 @@ export default class Workstreams extends View {
       .tooltip(st ? `${st.issue ? `#${st.issue.number} ` : ""}${st.title}` : row.space.name)
       .on_click(() => this.select(row))
       .child(div().text_color(selected === row.id ? t.foreground : t.muted).child(text))
-      .when(loud, (el) => el.child(div().absolute().top(3).right(2).size(5).rounded(3).bg(t[top.status]))));
+      .when(loud, (el) => el.child(div().absolute().top(3).right(2).size(5).rounded(3).bg(color))));
   }
 
   renderDetail(t) {
@@ -655,6 +842,13 @@ export default class Workstreams extends View {
     if (narrow()) {
       return shell(v_flex().flex_1().justify_end().items_center().pb(8)
         .child(div().id("collapse").text_size(13).text_color(t.dim).hover((s) => s.text_color(t.foreground)).on_click(toggleSidebar).child("»")));
+    }
+    if (shared(SELECTED) === "cleanup") {
+      if (this.shownRow !== "cleanup") {
+        this.shownRow = "cleanup";
+        this.confirming = null;
+      }
+      return shell(v_flex().id("ws-detail").flex_1().min_h(0).px(14).pt(10).pb(14).gap(8).overflow_y_scrollbar().children(this.cleanupDetail(t)));
     }
     const sp = spaces(), ps = panes();
     const m = model(this.streams, this.git.info, sp, ps);
@@ -666,6 +860,37 @@ export default class Workstreams extends View {
     if (!row) return shell(div().p(14).text_color(t.dim).child("Pick a workstream or a space."));
     const body = row.kind === "ws" ? this.wsDetail(row, t) : this.spaceDetail(row, t);
     return shell(v_flex().id("ws-detail").flex_1().min_h(0).px(14).pt(10).pb(14).gap(8).overflow_y_scrollbar().children(body));
+  }
+
+  cleanupDetail(t) {
+    const items = toClean();
+    const out = [
+      this.kindLine(t, "clean up", div().text_size(11).text_color(t.dim).child("local git only")),
+      div().flex_none().text_size(12).text_color(t.muted).child("Worktrees whose branch is gone from the remote, usually because it was merged."),
+    ];
+    if (!items.length) out.push(div().flex_none().text_size(12).text_color(t.dim).child("Nothing to clean up."));
+    for (const it of items) {
+      const id = `${it.path}|${it.branch}`;
+      const asking = this.confirming === id;
+      out.push(v_flex().flex_none().gap(5).pt(4)
+        .child(h_flex().gap(6).items_center()
+          .child(div().flex_none().text_color(t.foreground).child(it.repo))
+          .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(it.branch)))
+        .child(div().truncate().text_size(11).text_color(t.dim).child(it.stream ? `${tilde(it.path)} · in ${it.stream}` : tilde(it.path)))
+        .when(it.dirty, (el) => el.child(div().text_size(11.5).text_color(t.blocked).child("Has uncommitted or untracked files, so it can't be removed from here.")))
+        .when(asking, (el) => el.child(v_flex().gap(8).p(10).rounded(8).bg(t.raised)
+          .child(div().text_size(12).text_color(t.foreground).child("Remove this worktree? Its spaces close, ending their terminals. The branch stays."))
+          .child(h_flex().gap(6)
+            .child(button(t, "clean-yes", "Remove", (cx) => {
+              this.confirming = null;
+              cx.spawn(async () => this.removeWorktree(it));
+            }, { danger: true }))
+            .child(button(t, "clean-no", "Cancel", (cx) => { this.confirming = null; cx.notify(); })))))
+        .when(!asking, (el) => el.child(h_flex().gap(6)
+          .when(!it.dirty, (r) => r.child(button(t, `clean-rm-${id}`, "Remove…", (cx) => { this.confirming = id; cx.notify(); })))
+          .child(button(t, `clean-keep-${id}`, "Keep", () => setShared(KEPT, { ...kept(), [id]: true }))))));
+    }
+    return out;
   }
 
   kindLine(t, label, right = null) {
@@ -711,8 +936,16 @@ export default class Workstreams extends View {
         .child(div().flex_none().text_color(t.dim).child(where === "home" ? "Lead" : (a.program?.name ?? "").split(" ")[0]))
         .child(div().flex_1().min_w(0).truncate().text_color(a.status === "idle" ? t.muted : t.foreground).child(a.label))
         .when(Boolean(where) && where !== "home", (el) => el.child(div().flex_none().max_w(110).truncate().text_size(11).text_color(t.dim).child(where)))
+        .when(waiting(a), (el) => el.child(quiet(t, `park-${a.address}`, "Park", () => run("tab.settle", { id: a.tab })).text_size(11)
+          .tooltip("Put its tab away until it needs you again")))
+        .when(a.settled && !waiting(a), (el) => el.child(quiet(t, `back-${a.address}`, "Bring back", () => run("tab.unsettle", { id: a.tab })).text_size(11)))
         .child(mark(t, a, true));
     }))];
+  }
+
+  /** Upkeep under a hairline at the end of the detail. */
+  footer(t, items) {
+    return h_flex().flex_none().mt(4).pt(10).gap(14).items_center().flex_wrap().border_t(1).border_color(t.border).children(items);
   }
 
   // Runs herdr-stream; a failure shows as a notification with its message.
@@ -755,22 +988,6 @@ export default class Workstreams extends View {
         .child(this.link(t, "ws-home", "Home space", (cx) => this.openSpace(row, "home", cx)))
         .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(tilde(st.home))),
     ];
-    if (this.confirming === key) {
-      out.push(v_flex().flex_none().gap(8).p(10).rounded(8).bg(t.raised)
-        .child(div().text_size(12).text_color(t.foreground).child("Archive this workstream? Its home moves to .archive; worktrees, branches and spaces stay."))
-        .child(h_flex().gap(6)
-          .child(button(t, "ws-archive-yes", "Archive", (cx) => {
-            this.confirming = null;
-            cx.spawn(async () => { if (await this.stream(["archive", key]) !== null) setShared(SELECTED, null); });
-          }, { danger: true }))
-          .child(button(t, "ws-archive-no", "Cancel", (cx) => { this.confirming = null; cx.notify(); }))));
-    } else {
-      out.push(h_flex().flex_none().gap(6).flex_wrap()
-        .child(button(t, "ws-sync", "Sync", (cx) => cx.spawn(async () => {
-          if (await this.stream(["sync", key]) !== null) notify({ title: `Synced ${key}`, body: "AGENTS.md and Claude settings list its worktrees.", level: "success", timeout: 3000 });
-        })))
-        .child(button(t, "ws-archive", "Archive…", (cx) => { this.confirming = key; cx.notify(); })));
-    }
     out.push(this.section(t, "Repos"));
     if (!st.worktrees.length) {
       out.push(div().flex_none().text_size(12).text_color(t.dim).child(`None yet. Ask the workstreams skill, or run herdr-stream add ${key} --repo <repo> --branch <branch>.`));
@@ -786,9 +1003,26 @@ export default class Workstreams extends View {
           .child(div().flex_1().min_w(0).truncate().text_color(hasSpace ? t.foreground : t.muted).child(w.repo))
           .child(this.aheadBehind(t, g)))
         .child(div().truncate().text_size(11.5).text_color(g === null ? t.blocked : t.dim)
-          .child(g === null ? "missing" : g ? (g.upstream ? g.branch : `${g.branch} · not pushed`) : "…")));
+          .child(g === null ? "missing" : g ? (g.upstream ? g.branch : `${g.branch} · ${g.gone ? "gone from remote" : "not pushed"}`) : "…")));
     }
     out.push(this.section(t, "Agents"), ...this.agentList(row, t));
+    if (this.confirming === key) {
+      out.push(v_flex().flex_none().mt(4).gap(8).p(10).rounded(8).bg(t.raised)
+        .child(div().text_size(12).text_color(t.foreground).child("Archive this workstream? Its home moves to .archive; worktrees, branches and spaces stay."))
+        .child(h_flex().gap(6)
+          .child(button(t, "ws-archive-yes", "Archive", (cx) => {
+            this.confirming = null;
+            cx.spawn(async () => { if (await this.stream(["archive", key]) !== null) setShared(SELECTED, null); });
+          }, { danger: true }))
+          .child(button(t, "ws-archive-no", "Cancel", (cx) => { this.confirming = null; cx.notify(); }))));
+    } else {
+      out.push(this.footer(t, [
+        quiet(t, "ws-sync", "Sync", (cx) => cx.spawn(async () => {
+          if (await this.stream(["sync", key]) !== null) notify({ title: `Synced ${key}`, body: "AGENTS.md and Claude settings list its worktrees.", level: "success", timeout: 3000 });
+        })).tooltip("Rewrite AGENTS.md's worktree list and the Claude settings"),
+        quiet(t, "ws-archive", "Archive…", (cx) => { this.confirming = key; cx.notify(); }, { danger: true }),
+      ]));
+    }
     return out;
   }
 
@@ -804,14 +1038,12 @@ export default class Workstreams extends View {
         .when(Boolean(g), (el) => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(g.branch)))
         .child(this.aheadBehind(t, g)),
       div().flex_none().text_size(11).font_family(settings().font_family ?? "JetBrains Mono").text_color(t.dim).child(tilde(place(s, panes()))),
-      h_flex().flex_none().gap(6).flex_wrap()
-        .child(button(t, "sp-tab", "New tab", () => run("tab.new", { space: s.id, focus: true })))
-        .when(Boolean(g), (el) => el.child(button(t, "sp-home", isHome ? "Move to Checkouts" : "Move to Home", () => {
-          setShared(PLACES, { ...moved(), [f]: isHome ? "checkout" : "home" });
-        })))
-        .child(button(t, "sp-close", "Close space", () => run("space.close", { id: s.id }))),
+      ...(g ? [h_flex().flex_none().child(this.link(t, "sp-home", isHome ? "Move to Checkouts" : "Move to Home", () => {
+        setShared(PLACES, { ...moved(), [f]: isHome ? "checkout" : "home" });
+      }))] : []),
       this.section(t, "Agents"),
       ...this.agentList(row, t),
+      this.footer(t, [quiet(t, "sp-close", "Close space", () => run("space.close", { id: s.id }), { danger: true })]),
     ];
   }
 

@@ -1,7 +1,7 @@
 ---
 name: workstreams
 description: >-
-  Create and manage Herdr workstreams: a home folder at ~/.herdr/streams/<key> that groups one unit of work's worktrees
+  Create and manage Herdr workstreams: a home folder under ~/.herdr/streams that groups one unit of work's worktrees
   across repositories, with an AGENTS.md and notes. Use when asked to start or create a workstream, add a repository or
   worktree to one, attach an existing checkout, find a workstream's home or space, or list or archive workstreams.
 ---
