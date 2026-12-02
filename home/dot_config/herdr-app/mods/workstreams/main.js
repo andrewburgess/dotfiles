@@ -119,10 +119,12 @@ const clean = (s) => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]️?(?=\s)|(?!(?
  * else the agent's own title when it says more than the program's name or a path.
  */
 function agentLabel(a, tab) {
-  if (tab?.named) return tab.name;
+  const prog = a.program?.name;
+  // A tab named after its program was named by Herdr, not a person: it follows the live title, as the tab bar does.
+  if (tab?.named && tab.name !== prog) return tab.name;
   const live = clean(a.title);
   const path = /^[~/]/.test((a.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
-  return live && !path && live !== a.program?.name && live.toLowerCase() !== a.program?.key ? live : a.program?.name || a.tab_name || "";
+  return live && !path && live !== prog && live.toLowerCase() !== a.program?.key ? live : prog || a.tab_name || "";
 }
 
 /**
@@ -181,12 +183,29 @@ function model(streams, info, sp, ps) {
 /** An agent waits on you: it's blocked, or it finished a turn you haven't answered or parked. */
 const waiting = (a) => a.status === "blocked" || Boolean(a.turn);
 
-/** A row's group on the Your turn view. */
+const LANES = ["turn", "working", "parked", "idle"];
+
+/** An agent's group on the Your turn view. */
+const agentLane = (a) => (waiting(a) ? "turn" : a.status === "working" ? "working" : a.settled ? "parked" : "idle");
+
+/** A row's group on the Your turn view: its most urgent agent's. */
 function lane(row) {
-  if (row.agents.some(waiting)) return "turn";
-  if (row.agents.some((a) => a.status === "working")) return "working";
-  if (row.agents.some((a) => a.settled)) return "parked";
-  return "idle";
+  return LANES.find((l) => row.agents.some((a) => agentLane(a) === l)) ?? "idle";
+}
+
+/**
+ * A row split by lane, each part holding only that lane's agents. Idle agents stay with the row's
+ * most urgent part so they don't fold away from it.
+ */
+function laneParts(row) {
+  const top = lane(row);
+  const parts = new Map();
+  for (const a of row.agents) {
+    const l = agentLane(a) === "idle" ? top : agentLane(a);
+    parts.set(l, [...(parts.get(l) ?? []), a]);
+  }
+  if (!parts.size) return [[top, row]];
+  return [...parts].map(([l, agents]) => [l, parts.size > 1 ? { ...row, agents, part: l } : row]);
 }
 
 /** When a row's longest-waiting agent started waiting. */
@@ -750,7 +769,7 @@ export default class Workstreams extends View {
   // Your turn view: rows by what they need from you, the longest waiting first. Idle rows fold away.
   laneRows(all, t, selected, sec) {
     const by = { turn: [], working: [], parked: [], idle: [] };
-    for (const r of all) by[lane(r)].push(r);
+    for (const r of all) for (const [l, part] of laneParts(r)) by[l].push(part);
     by.turn.sort((x, y) => waitedSince(x) - waitedSince(y));
     const one = (r) => (r.kind === "ws" ? [this.wsRow(r, t, selected)] : this.plainRow(r, t, selected));
     const count = (n) => div().pr(6).text_size(11.5).text_color(t.dim).child(String(n));
@@ -828,7 +847,7 @@ export default class Workstreams extends View {
     const open = row.spaces.length > 0;
     const on = selected === row.id;
     return v_flex().flex_none().py(3).border_b(1).border_color(t.border).when(lane(row) === "parked", (el) => el.opacity(0.6))
-      .child(this.group(on, t, this.rowShell(`row-${row.id}`, on, t, row)
+      .child(this.group(on, t, this.rowShell(`row-${row.id}${row.part ? `-${row.part}` : ""}`, on, t, row)
         .tooltip(`${st.issue ? `#${st.issue.number} ` : ""}${st.title}`)
         .when(Boolean(st.issue), (el) => el.child(div().flex_none().text_size(11.5).text_color(t.dim).child(String(st.issue.number))))
         .child(div().flex_1().min_w(0).truncate().text_color(open ? t.foreground : t.muted).child(st.title || st.key)),
@@ -843,7 +862,7 @@ export default class Workstreams extends View {
     const name = s.named || !g ? s.name : g.name;
     const branch = g && g.branch.toLowerCase() !== name.toLowerCase() ? g.branch : "";
     const on = selected === row.id;
-    return [this.group(on, t, this.rowShell(`row-${row.id}`, on, t, row)
+    return [this.group(on, t, this.rowShell(`row-${row.id}${row.part ? `-${row.part}` : ""}`, on, t, row)
       .child(h_flex().flex_1().min_w(0).gap(7).items_center()
         .child(div().flex_none().max_w(160).truncate().text_color(t.foreground).child(name))
         .when(Boolean(branch), (el) => el.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(branch)))),
