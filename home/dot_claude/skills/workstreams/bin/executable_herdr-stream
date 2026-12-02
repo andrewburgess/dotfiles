@@ -190,7 +190,8 @@ this folder only holds notes and coordinates them. It is not a git repository.
   herdr-app do tab.rename --id "\$(herdr-app ls | jq -r --arg t "\$HC_TERMINAL_ID" '.spaces[].tabs[] | select(any(.terminals[]; .terminal == \$t)) | .id')" --name "<short description>"
   \`\`\`
 
-- Read \`.context/notes.md\` before acting, and add to it when a decision or next step changes.
+- Read \`.context/notes.md\` before acting. When a decision or next step changes, add it under \`## Log\` and rewrite
+  \`## Now\` as 1–3 sentences on where things stand; the Herdr sidebar shows that section.
 EOF
     [ -z "$issue_line" ] || printf '%s\n' "$issue_line"
     printf '\n## Worktrees\n\n'
@@ -201,6 +202,21 @@ Read a repository's AGENTS.md or CLAUDE.md before changing code there. Change co
 worktree, never here. Start workers in the worktree they change.
 EOF
   } >"$home/AGENTS.md"
+}
+
+# Gives the notes a `## Now` section, which the Herdr sidebar shows, above a `## Log` holding whatever was there.
+seed_notes() {
+  local notes="$1/.context/notes.md" tmp
+  mkdir -p "$1/.context"
+  if [ ! -s "$notes" ]; then
+    printf '# Notes\n\n## Now\n\n## Log\n' >"$notes"
+  elif ! grep -q '^## Now[[:space:]]*$' "$notes"; then
+    tmp=$(mktemp)
+    awk 'NR == 1 && /^# / { print; print "\n## Now\n\n## Log"; next }
+      NR == 1 { print "## Now\n\n## Log\n" } { print }' "$notes" >"$tmp"
+    cat "$tmp" >"$notes"
+    rm -f "$tmp"
+  fi
 }
 
 cmd_sync() {
@@ -224,6 +240,7 @@ cmd_sync() {
     rm -f "$block"
   fi
   [ -f "$home/CLAUDE.md" ] || printf '@AGENTS.md\n' >"$home/CLAUDE.md"
+  seed_notes "$home"
   mkdir -p "$home/.claude"
   settings="$home/.claude/settings.local.json"
   [ -f "$settings" ] || printf '{}\n' >"$settings"
@@ -259,8 +276,7 @@ cmd_new() {
     [ -n "$title" ] || say "Couldn't read issue $irepo#$issue's title; using the key"
   fi
   [ -n "$title" ] || title=$key
-  mkdir -p "$home/.context"
-  [ -f "$home/.context/notes.md" ] || printf '# Notes\n' >"$home/.context/notes.md"
+  seed_notes "$home"
   printf '{}\n' >"$meta"
   jq_write "$meta" --arg k "$key" --arg t "$title" --arg n "$issue" --arg r "$irepo" --arg b "$branch" \
     --arg c "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '

@@ -9,7 +9,8 @@ description: >-
 # Workstreams
 
 A workstream is one unit of work, usually a popularlab/product issue or an epic, that can span repositories. Its home
-folder holds `AGENTS.md` (plus a `CLAUDE.md` that imports it), `.context/notes.md` for the running log, and
+folder holds `AGENTS.md` (plus a `CLAUDE.md` that imports it), `.context/notes.md` (a short `## Now` status the Herdr
+sidebar shows, then the running log), and
 `stream.json`, which lists its worktrees. The `workstreams` Herdr mod reads the same files.
 
 Run everything through the script; don't edit `stream.json` by hand:

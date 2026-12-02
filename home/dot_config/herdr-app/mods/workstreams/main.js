@@ -88,6 +88,16 @@ function duration(ms) {
   return h < 24 ? `${h}h` : `${Math.floor(h / 24)}d`;
 }
 
+/** A workstream notes file's `## Now` section as one paragraph; empty when there's none. */
+function nowOf(text) {
+  const lines = (text ?? "").split("\n");
+  const start = lines.findIndex((l) => /^##\s+Now\s*$/i.test(l));
+  if (start < 0) return "";
+  const rest = lines.slice(start + 1);
+  const end = rest.findIndex((l) => /^#{1,2}\s/.test(l));
+  return (end < 0 ? rest : rest.slice(0, end)).join(" ").replace(/\s+/g, " ").trim();
+}
+
 // Drops what an agent puts before its title: a status glyph or spinner and the separator after it,
 // and Codex's blinking "[ ! ] " mark. Stops at a bracket, quote or emoji (same rule as my-agents).
 const clean = (s) => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]️?(?=\s)|(?!(?:\p{Emoji}️|[#*]⃣))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
@@ -328,6 +338,51 @@ export default class Workstreams extends View {
       if (window()?.visible === false) return;
       if (!this.streamWatch) this.watchStreams(cx);
       this.loadStreams(cx);
+      this.loadNow(cx);
+    });
+  }
+
+  /** Keeps `this.now` on the shown workstream's notes, watching its .context folder for edits. */
+  followNotes(row, cx) {
+    const st = row?.kind === "ws" ? row.stream : null;
+    if ((st?.key ?? null) === (this.now?.key ?? null)) return;
+    this.notesWatch?.cancel?.();
+    this.notesWatch = null;
+    this.now = st ? { key: st.key, home: st.home, text: "", at: 0 } : null;
+    if (!st) return;
+    this.loadNow(cx);
+    const dir = `${st.home}/.context`;
+    let current = watchFolder(dir);
+    this.notesWatch = current;
+    cx.spawn(async (cx) => {
+      try {
+        for (;;) {
+          await current;
+          if (this.notesWatch !== current) return;
+          this.loadNow(cx);
+          current = watchFolder(dir);
+          this.notesWatch = current;
+        }
+      } catch {}
+      if (this.notesWatch === current) this.notesWatch = null;
+    });
+  }
+
+  loadNow(cx) {
+    const now = this.now;
+    if (!now) return;
+    cx.spawn(async (cx) => {
+      const f = `${now.home}/.context/notes.md`;
+      let text = "", at = 0;
+      try { text = nowOf(await readTextFile(f)); } catch {}
+      try {
+        const r = await exec("stat", ["-f", "%m", f]);
+        if (r.code === 0) at = Number(r.stdout.trim()) * 1000;
+      } catch {}
+      if (this.now !== now) return;
+      now.text = text;
+      now.at = at;
+      cx.notify();
     });
   }
 
@@ -386,6 +441,7 @@ export default class Workstreams extends View {
     }
     this.busy = busy;
     this.git.tick(this.wanted(m), finished, cx);
+    if (this.detail) this.followNotes(narrow() ? null : this.selectedRow(m), cx);
     if (!this.detail && this.order(m, sp)) cx.notify();
   }
 
@@ -617,6 +673,17 @@ export default class Workstreams extends View {
       .child(label).when(Boolean(right), (el) => el.child(right));
   }
 
+  /** Where the workstream stands, from its notes' `## Now`, and how long ago the notes changed. */
+  nowLine(key, t) {
+    const now = this.now;
+    if (now?.key !== key || !now.text) return [];
+    const ago = Date.now() - now.at;
+    return [v_flex().flex_none().gap(2)
+      .child(div().text_size(12).text_color(t.foreground).child(now.text))
+      .when(now.at > 0, (el) => el.child(div().text_size(11).text_color(t.dim)
+        .child(ago < 60000 ? "Updated just now" : `Updated ${duration(ago)} ago`)))];
+  }
+
   section(t, label) {
     return div().pt(6).flex_none().text_size(11).text_color(t.dim).child(label);
   }
@@ -634,9 +701,10 @@ export default class Workstreams extends View {
 
   agentList(row, t) {
     if (!row.agents.length) return [div().flex_none().text_size(12).text_color(t.dim).child("No agents")];
-    return row.agents.map((a) => {
+    // One block, so the detail body's gap doesn't spread the rows apart.
+    return [v_flex().flex_none().mt(-4).children(row.agents.map((a) => {
       const where = row.kind === "ws" ? this.wsRepo(row, a) : null;
-      return h_flex().id(`dag-${a.address}`).h(26).flex_none().mx(-6).px(6).gap(7).items_center().rounded(6).cursor_pointer()
+      return h_flex().id(`dag-${a.address}`).h(22).flex_none().mx(-6).px(6).gap(6).items_center().rounded(6).text_size(12).cursor_pointer()
         .when(a.focused, (el) => el.bg(t.selected))
         .hover((s) => s.bg(t.hover))
         .on_click(() => run("pane.focus", { pane: a.pane }))
@@ -644,7 +712,7 @@ export default class Workstreams extends View {
         .child(div().flex_1().min_w(0).truncate().text_color(a.status === "idle" ? t.muted : t.foreground).child(a.label))
         .when(Boolean(where) && where !== "home", (el) => el.child(div().flex_none().max_w(110).truncate().text_size(11).text_color(t.dim).child(where)))
         .child(mark(t, a, true));
-    });
+    }))];
   }
 
   // Runs herdr-stream; a failure shows as a notification with its message.
@@ -679,6 +747,7 @@ export default class Workstreams extends View {
       h_flex().flex_none().gap(6).items_start()
         .when(Boolean(st.issue), (el) => el.child(div().flex_none().text_color(t.dim).font_semibold().child(`#${st.issue.number}`)))
         .child(div().flex_1().min_w(0).font_semibold().text_color(t.foreground).child(st.title || key)),
+      ...this.nowLine(key, t),
       h_flex().flex_none().gap(12).items_center().flex_wrap()
         .when(Boolean(st.issue), (el) => el.child(this.link(t, "ws-issue", "Open issue", () => openItem({
           kind: "issue", repo: st.issue.repo, number: st.issue.number, space: this.spaceFor(row)?.id,
