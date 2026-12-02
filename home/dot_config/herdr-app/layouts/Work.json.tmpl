@@ -26,21 +26,24 @@
           "type": "column",
           "children": [
             {
-              "id": "spaces",
+              "id": "streams",
               "type": "block",
               "content": {
-                "mod": "my-spaces"
+                "mod": "workstreams"
               },
               "size": {
-                "weight": 1
+                "weight": 2
               },
               "min": 90
             },
             {
-              "id": "agents",
+              "id": "stream-detail",
               "type": "block",
               "content": {
-                "mod": "my-agents"
+                "mod": "workstreams",
+                "props": {
+                  "role": "detail"
+                }
               },
               "size": {
                 "weight": 1
