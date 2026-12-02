@@ -507,9 +507,14 @@ export default class Workstreams extends View {
     if (changed) setShared("space.colors", kept);
   }
 
+  // A row and its agent lines share one highlight: separate rounded ones stacked into a lumpy shape.
+  group(on, t, header, lines) {
+    return v_flex().flex_none().rounded(7).when(on, (el) => el.bg(t.selected)).when(lines.length > 0, (el) => el.pb(3))
+      .child(header).children(lines);
+  }
+
   rowShell(id, on, t, row) {
     return h_flex().id(id).h(28).flex_none().px(8).gap(8).items_center().rounded(7).cursor_pointer()
-      .when(on, (el) => el.bg(t.selected))
       .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
       .on_click(() => this.select(row))
       .on_mouse_down("right", () => {
@@ -519,15 +524,15 @@ export default class Workstreams extends View {
   }
 
   // Lines under a row for its agents that are working or waiting; idle ones are in the detail.
-  agentLines(row, t) {
+  // The focused agent reads brighter rather than taking a highlight of its own.
+  agentLines(row, t, on) {
     return row.agents.filter((a) => a.status !== "idle").map((a) => {
       const who = row.kind === "ws" && this.wsRepo(row, a) === "home" ? "lead" : (a.program?.name ?? "").split(" ")[0];
       return h_flex().id(`ag-${a.address}`).h(22).flex_none().pl(18).pr(8).gap(6).items_center().rounded(6).text_size(12).cursor_pointer()
-        .when(a.focused, (el) => el.bg(t.selected))
-        .hover((s) => s.bg(t.hover))
+        .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
         .on_click(() => run("pane.focus", { pane: a.pane }))
         .when(Boolean(who), (el) => el.child(div().flex_none().text_color(t.dim).child(who)))
-        .child(div().flex_1().min_w(0).truncate().text_color(a.status === "working" ? t.muted : t.foreground).child(a.label))
+        .child(div().flex_1().min_w(0).truncate().text_color(a.focused || a.status !== "working" ? t.foreground : t.muted).child(a.label))
         .child(mark(t, a));
     });
   }
@@ -542,13 +547,13 @@ export default class Workstreams extends View {
   wsRow(row, t, selected) {
     const st = row.stream;
     const open = row.spaces.length > 0;
+    const on = selected === row.id;
     return v_flex().flex_none().py(3).border_b(1).border_color(t.border)
-      .child(this.rowShell(`row-${row.id}`, selected === row.id, t, row)
+      .child(this.group(on, t, this.rowShell(`row-${row.id}`, on, t, row)
         .tooltip(`${st.issue ? `#${st.issue.number} ` : ""}${st.title}`)
         .when(Boolean(st.issue), (el) => el.child(div().flex_none().text_size(11.5).text_color(t.dim).child(String(st.issue.number))))
-        .child(div().flex_1().min_w(0).truncate().text_color(open ? t.foreground : t.muted).child(st.title || st.key))
-        .child(mark(t, topAgent(row))))
-      .children(this.agentLines(row, t));
+        .child(div().flex_1().min_w(0).truncate().text_color(open ? t.foreground : t.muted).child(st.title || st.key)),
+      this.agentLines(row, t, on)));
   }
 
   plainRow(row, t, selected) {
@@ -558,14 +563,12 @@ export default class Workstreams extends View {
     // when the name already says it.
     const name = s.named || !g ? s.name : g.name;
     const branch = g && g.branch.toLowerCase() !== name.toLowerCase() ? g.branch : "";
-    return [
-      this.rowShell(`row-${row.id}`, selected === row.id, t, row)
-        .child(h_flex().flex_1().min_w(0).gap(7).items_center()
-          .child(div().flex_none().max_w(160).truncate().text_color(t.foreground).child(name))
-          .when(Boolean(branch), (el) => el.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(branch))))
-        .child(mark(t, topAgent(row))),
-      ...this.agentLines(row, t),
-    ];
+    const on = selected === row.id;
+    return [this.group(on, t, this.rowShell(`row-${row.id}`, on, t, row)
+      .child(h_flex().flex_1().min_w(0).gap(7).items_center()
+        .child(div().flex_none().max_w(160).truncate().text_color(t.foreground).child(name))
+        .when(Boolean(branch), (el) => el.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(branch)))),
+    this.agentLines(row, t, on))];
   }
 
   // A rail cell: a workstream's issue number, else the row's place in the list, and a dot when an agent needs you.
