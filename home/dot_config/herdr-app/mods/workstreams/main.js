@@ -70,13 +70,14 @@ function place(s, ps) {
 const moved = () => shared(PLACES) ?? {};
 
 /**
- * Whether a loose space goes under Home or Checkouts: where someone moved its folder, else Home
- * for product, ~/.claude and folders that aren't git repos.
+ * Whether a loose space goes under Home or Checkouts. A folder that isn't a git repo is always a
+ * home; a repo goes where someone moved it, else Home for product and Checkouts for the rest.
  * @param f The space's folder
  * @param g Its git info: null when not a repo, undefined while unknown
  */
 function section(f, g) {
-  return moved()[f] ?? ([`${home()}/Projects/product`, `${home()}/.claude`].includes(f) || g === null ? "home" : "checkout");
+  if (g === null) return "home";
+  return moved()[f] ?? (f === `${home()}/Projects/product` ? "home" : "checkout");
 }
 
 function duration(ms) {
@@ -736,9 +737,9 @@ export default class Workstreams extends View {
       div().flex_none().text_size(11).font_family(settings().font_family ?? "JetBrains Mono").text_color(t.dim).child(tilde(place(s, panes()))),
       h_flex().flex_none().gap(6).flex_wrap()
         .child(button(t, "sp-tab", "New tab", () => run("tab.new", { space: s.id, focus: true })))
-        .child(button(t, "sp-home", isHome ? "Move to Checkouts" : "Move to Home", () => {
+        .when(Boolean(g), (el) => el.child(button(t, "sp-home", isHome ? "Move to Checkouts" : "Move to Home", () => {
           setShared(PLACES, { ...moved(), [f]: isHome ? "checkout" : "home" });
-        }))
+        })))
         .child(button(t, "sp-close", "Close space", () => run("space.close", { id: s.id }))),
       this.section(t, "Agents"),
       ...this.agentList(row, t),
