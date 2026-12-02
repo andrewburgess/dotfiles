@@ -189,19 +189,13 @@ write_agents() {
     cat <<EOF
 # $heading
 
-You're in this workstream's home folder, inside the Herdr app (herdr-app). Each repository has its own worktree;
-this folder only holds notes and coordinates them. It is not a git repository.
+This workstream runs in the Herdr app (herdr-app). Each repository has its own worktree; the home folder,
+\`$home\`, only holds notes and coordinates them. It is not a git repository.
 
 ## Start
 
-- When \`\$HC_TERMINAL_ID\` is set, rename your Herdr tab to what you're working on now, and again when that changes:
-
-  \`\`\`sh
-  herdr-app do tab.rename --id "\$(herdr-app ls | jq -r --arg t "\$HC_TERMINAL_ID" '.spaces[].tabs[] | select(any(.terminals[]; .terminal == \$t)) | .id')" --name "<short description>"
-  \`\`\`
-
-- Read \`.context/notes.md\` before acting. When a decision or next step changes, add it under \`## Log\` and rewrite
-  \`## Now\` as 1–3 sentences on where things stand; the Herdr sidebar shows that section.
+- Read \`$home/.context/notes.md\` before acting. When a decision or next step changes, add it under \`## Log\` and
+  rewrite \`## Now\` as 1–3 sentences on where things stand; the Herdr sidebar shows that section.
 EOF
     [ -z "$issue_line" ] || printf '%s\n' "$issue_line"
     printf '\n## Worktrees\n\n'
