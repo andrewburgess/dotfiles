@@ -409,7 +409,7 @@ export default class Workstreams extends View {
   init(_props, cx) {
     const p = props() ?? {};
     if (p.newStream || p.editStream) return this.initPrompt(cx);
-    if (p.wsMenu || p.spMenu) return this.initMenu(cx);
+    if (p.wsMenu || p.spMenu || p.agMenu) return this.initMenu(cx);
     if (p.moveTab) return this.initMove(cx);
     this.detail = p.role === "detail";
     this.streams = [];
@@ -708,8 +708,22 @@ export default class Workstreams extends View {
       return v_flex().size_full().min_h(0).bg(t.chrome).pt(6)
         .child(v_flex().id("ws-rail").flex_1().min_h(0).gap(2).overflow_y_scrollbar().children(all.map((r, i) => this.cell(r, i, t, selected))));
     }
-    const sec = (id, label, extra = null) => h_flex().id(id).h(30).flex_none().pl(8).pr(2).pt(6).items_center().justify_between()
-      .text_size(11.5).text_color(t.dim).child(label).when(Boolean(extra), (el) => el.child(extra));
+    if (!this.open) {
+      try { this.open = JSON.parse(localStorage.getItem("open")) ?? {}; } catch { this.open = {}; }
+    }
+    /** A section: its header with a count and Show/Hide switch, then its rows while open. */
+    const sec = (id, label, n, rows, { extra = null, start = true } = {}) => {
+      const open = this.open[id] ?? start;
+      const fold = this.fold(t, `${id}-fold`, n, open, () => {
+        this.open[id] = !open;
+        try { localStorage.setItem("open", JSON.stringify(this.open)); } catch {}
+      });
+      return [
+        h_flex().id(id).h(40).flex_none().pl(8).pr(2).pt(12).items_center().justify_between().text_size(16).text_color(t.dim)
+          .child(label).child(extra ? h_flex().items_center().gap(2).child(fold).child(extra) : fold),
+        ...(open ? rows : []),
+      ];
+    };
     const waitingRows = all.filter((r) => lane(r) === "turn").length;
     const rows = this.mode === "turn" ? this.laneRows(all, t, selected, sec) : this.treeRows(m, t, selected, sec);
     return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13)
@@ -741,12 +755,14 @@ export default class Workstreams extends View {
       .child(svg("mods/workspace-chrome/plus.svg").size(14));
     const clean = toClean();
     const on = selected === "cleanup";
+    // Workstreams whose agents are all parked move to their own section.
+    const parked = m.streams.filter((r) => lane(r) === "parked");
+    const live = m.streams.filter((r) => !parked.includes(r));
     return [
-      ...(m.homes.length ? [sec("sec-home", "Home"), ...m.homes.flatMap((r) => this.plainRow(r, t, selected))] : []),
-      sec("sec-ws", "Workstreams", plus),
-      ...(m.streams.length ? m.streams.map((r) => this.wsRow(r, t, selected)) : [div().px(8).pb(6).text_size(12).text_color(t.dim).child("None yet. Start one with + or the workstreams skill.")]),
-      sec("sec-co", "Checkouts"),
-      ...m.checkouts.flatMap((r) => this.plainRow(r, t, selected)),
+      ...(m.homes.length ? sec("sec-home", "Home", m.homes.length, m.homes.flatMap((r) => this.plainRow(r, t, selected))) : []),
+      ...sec("sec-ws", "Workstreams", live.length, m.streams.length ? live.map((r) => this.wsRow(r, t, selected)) : [div().px(8).pb(6).text_size(12).text_color(t.dim).child("None yet. Start one with + or the workstreams skill.")], { extra: plus }),
+      ...(parked.length ? sec("sec-ws-parked", "Parked", parked.length, parked.map((r) => this.wsRow(r, t, selected))) : []),
+      ...sec("sec-co", "Checkouts", m.checkouts.length, m.checkouts.flatMap((r) => this.plainRow(r, t, selected))),
       h_flex().id("ws-open-repo").h(28).flex_none().px(8).items_center().rounded(7).text_size(12).text_color(t.dim)
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
         .on_click((_e, cx) => cx.spawn(async () => {
@@ -754,38 +770,40 @@ export default class Workstreams extends View {
           if (folder) run("space.new", { folder });
         }))
         .child("+ Open repo…"),
-      ...(clean.length ? [
-        sec("sec-clean", "Clean up"),
+      ...(clean.length ? sec("sec-clean", "Clean up", clean.length, [
         h_flex().id("row-cleanup").h(28).flex_none().px(8).gap(8).items_center().justify_between().rounded(7).cursor_pointer()
           .when(on, (el) => el.bg(t.selected))
           .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
           .on_click((_e, cx) => { setShared(SELECTED, "cleanup"); this.scanCleanup(cx); })
           .child(div().text_color(t.foreground).child("Finished worktrees"))
           .child(div().text_size(11.5).text_color(t.dim).child(String(clean.length))),
-      ] : []),
+      ]) : []),
     ];
   }
 
-  // Your turn view: rows by what they need from you, the longest waiting first. Idle rows fold away.
+  // Your turn view: rows by what they need from you, the longest waiting first. Idle rows start folded.
   laneRows(all, t, selected, sec) {
     const by = { turn: [], working: [], parked: [], idle: [] };
     for (const r of all) for (const [l, part] of laneParts(r)) by[l].push(part);
     by.turn.sort((x, y) => waitedSince(x) - waitedSince(y));
     const one = (r) => (r.kind === "ws" ? [this.wsRow(r, t, selected)] : this.plainRow(r, t, selected));
-    const count = (n) => div().pr(6).text_size(11.5).text_color(t.dim).child(String(n));
     const none = (text) => div().px(8).pb(6).text_size(12).text_color(t.dim).child(text);
-    const fold = h_flex().id("lane-idle-fold").gap(6).pr(6).items_center().cursor_pointer().text_size(11.5).text_color(t.dim)
-      .hover((s) => s.text_color(t.foreground))
-      .on_click((_e, cx) => { this.idleOpen = !this.idleOpen; cx.notify(); })
-      .child(String(by.idle.length)).child(this.idleOpen ? "Hide" : "Show");
+    const group = (l, title, empty, start = true) =>
+      (by[l].length || empty ? sec(`lane-${l}`, title, by[l].length, by[l].length ? by[l].flatMap(one) : [none(empty)], { start }) : []);
     return [
-      sec("lane-turn", "Your turn", count(by.turn.length)),
-      ...(by.turn.length ? by.turn.flatMap(one) : [none("Nothing waiting on you.")]),
-      sec("lane-working", "Working", count(by.working.length)),
-      ...(by.working.length ? by.working.flatMap(one) : [none("Nothing running.")]),
-      ...(by.parked.length ? [sec("lane-parked", "Parked", count(by.parked.length)), ...by.parked.flatMap(one)] : []),
-      ...(by.idle.length ? [sec("lane-idle", "Idle", fold), ...(this.idleOpen ? by.idle.flatMap(one) : [])] : []),
+      ...group("turn", "Your turn", "Nothing waiting on you."),
+      ...group("working", "Working", "Nothing running."),
+      ...group("parked", "Parked"),
+      ...group("idle", "Idle", null, false),
     ];
+  }
+
+  /** A section header's count and Show/Hide switch. */
+  fold(t, id, n, open, toggle) {
+    return h_flex().id(id).gap(6).pr(6).items_center().cursor_pointer().text_size(11.5).text_color(t.dim)
+      .hover((s) => s.text_color(t.foreground))
+      .on_click((_e, cx) => { toggle(); cx.notify(); })
+      .child(String(n)).child(open ? "Hide" : "Show");
   }
 
   // Avatars elsewhere (the space picker) still read a color per space.
@@ -828,7 +846,10 @@ export default class Workstreams extends View {
       return h_flex().id(`ag-${a.address}`).h(22).flex_none().pl(18).pr(8).gap(6).items_center().rounded(6).text_size(12).cursor_pointer()
         .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
         .on_click(() => run("pane.focus", { pane: a.pane }))
-        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); moveTab(a.tab); })
+        .on_mouse_down("right", (_e, cx) => {
+          cx.stop_propagation();
+          this.popMenu({ agMenu: a.address, tab: a.tab, pane: a.pane, park: waiting(a) ? "park" : a.settled ? "back" : null });
+        })
         .when(Boolean(who), (el) => el.child(div().flex_none().text_color(t.dim).child(who)))
         .child(div().flex_1().min_w(0).truncate().text_color(a.focused || waiting(a) ? t.foreground : t.muted).child(a.label))
         .child(mark(t, a, true));
@@ -1033,11 +1054,21 @@ export default class Workstreams extends View {
   popMenu(p) {
     const list = this.menuItems(p);
     const rules = list.filter((it) => it[3]?.rule).length;
-    openOverlay({ mod: "workstreams", kind: "popup", width: p.spMenu ? 220 : 200, height: 10 + list.length * 31 + rules * 9, props: p });
+    openOverlay({ mod: "workstreams", kind: "popup", width: p.wsMenu ? 200 : 220, height: 10 + list.length * 31 + rules * 9, props: p });
   }
 
   /** `[label, icon, action, opts]`; `opts.rule` draws a line above the item. */
   menuItems(p) {
+    if (p.agMenu) {
+      const id = p.tab;
+      return [
+        ["Focus", "terminal", () => run("pane.focus", { pane: p.pane })],
+        ["Rename tab", "square-pen", () => run("tab.rename", { id })],
+        ...(p.park === "park" ? [["Park", "pin", () => run("tab.settle", { id })]] : []),
+        ...(p.park === "back" ? [["Bring back", "pin-off", () => run("tab.unsettle", { id })]] : []),
+        ["Move tab to workstream…", "layers", () => moveTab(id), { rule: true }],
+      ];
+    }
     if (p.spMenu) {
       const id = p.spMenu;
       const worktree = (action, size) => () => openOverlay({ mod: "worktree", kind: "dialog", ...size, props: { space: id, action } });
@@ -1412,7 +1443,7 @@ export default class Workstreams extends View {
   render() {
     const t = theme();
     if (props()?.newStream || props()?.editStream) return this.renderPrompt(t);
-    if (props()?.wsMenu || props()?.spMenu) return this.renderMenu(t);
+    if (props()?.wsMenu || props()?.spMenu || props()?.agMenu) return this.renderMenu(t);
     if (props()?.moveTab) return this.renderMove(t);
     return this.detail ? this.renderDetail(t) : this.renderList(t);
   }
