@@ -6,7 +6,7 @@
 // which has the branches, ahead/behind, every agent and the actions.
 
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, ScrollHandle, InputState, Input } from "gpui-base";
+import { v_flex, h_flex, ScrollHandle, InputState, Input, Scrollbar } from "gpui-base";
 import { spaces, panes, agents, run, exec, home, checking, readTextFile, pickFolder, openOverlay, closeOverlay, props, theme, settings, shared, setShared, watchFolder, window, layout, notify } from "herdr";
 import { openItem } from "./open-item.js";
 
@@ -887,6 +887,10 @@ export default class Workstreams extends View {
 
   renderDetail(t) {
     const shell = (el) => v_flex().size_full().min_h(0).bg(t.chrome).border_t(1).border_color(t.border).text_size(12.5).child(el);
+    // overflow_y_scrollbar() wraps its element, so the flex sizing never bounds it and it grows instead of scrolling.
+    const scroller = (children) => div().flex_1().min_h(0).relative()
+      .child(v_flex().id("ws-detail").absolute().inset_0().px(14).pt(10).pb(14).gap(8).overflow_y_scroll().children(children))
+      .child(Scrollbar.vertical("ws-detail").absolute().inset_0());
     if (narrow()) {
       return shell(v_flex().flex_1().justify_end().items_center().pb(8)
         .child(div().id("collapse").text_size(13).text_color(t.dim).hover((s) => s.text_color(t.foreground)).on_click(toggleSidebar).child("»")));
@@ -896,7 +900,7 @@ export default class Workstreams extends View {
         this.shownRow = "cleanup";
         this.confirming = null;
       }
-      return shell(v_flex().id("ws-detail").flex_1().min_h(0).px(14).pt(10).pb(14).gap(8).overflow_y_scrollbar().children(this.cleanupDetail(t)));
+      return shell(scroller(this.cleanupDetail(t)));
     }
     const sp = spaces(), ps = panes();
     const m = model(this.streams, this.git.info, sp, ps);
@@ -907,7 +911,7 @@ export default class Workstreams extends View {
     }
     if (!row) return shell(div().p(14).text_color(t.dim).child("Pick a workstream or a space."));
     const body = row.kind === "ws" ? this.wsDetail(row, t) : this.spaceDetail(row, t);
-    return shell(v_flex().id("ws-detail").flex_1().min_h(0).px(14).pt(10).pb(14).gap(8).overflow_y_scrollbar().children(body));
+    return shell(scroller(body));
   }
 
   cleanupDetail(t) {
