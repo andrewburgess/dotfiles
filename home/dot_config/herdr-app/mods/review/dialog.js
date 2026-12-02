@@ -10,6 +10,9 @@ import { agents, spaces, focused, hc, run, notify, props, closeOverlay, theme, s
 import { pickAgent, rememberTarget } from "./ask.js";
 import { PENDING, composeReview } from "./store.js";
 
+/** Rows a pick list shows before it scrolls; two open lists still fit the dialog with the preview at its minimum. */
+const LIST_ROWS = 5;
+
 /** A list the person picks from: `src` is `{ label, items: [{ id, label, text, on }] }`. */
 const pickList = (src, on) => src?.items?.length ? { src, on, open: false, picked: new Set(src.items.filter((i) => i.on).map((i) => i.id)) } : null;
 
@@ -100,7 +103,8 @@ export class Dialog {
         .child(div().id(`${name}-choose`).h(24).px(6).flex().items_center().rounded(5).text_size(12).text_color(t.dim).cursor_pointer()
           .hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click((_e, cx) => { l.open = !l.open; cx.notify(); })
           .child(l.open ? "Hide list" : "Choose…")))
-      .when(l.open, (e) => e.child(v_flex().id(`${name}-items`).max_h(150).overflow_y_scrollbar().p(4).rounded(8).border_1().border_color(t.border).bg(t.background)
+      // The row sizes to its content, so the list needs a height of its own to scroll in.
+      .when(l.open, (e) => e.child(v_flex().id(`${name}-items`).flex_none().h(Math.min(items.length, LIST_ROWS) * 26 + 10).overflow_y_scrollbar().p(4).rounded(8).border_1().border_color(t.border).bg(t.background)
         .children(items.map((it) => h_flex().id(`${name}-item-${it.id}`).h(26).flex_none().px(6).gap(8).items_center().rounded(5).cursor_pointer()
           .hover((s) => s.bg(t.hover)).on_click(toggle(it.id))
           .child(box(l.picked.has(it.id))).child(div().flex_1().min_w(0).truncate().text_size(13).child(it.label))))));
