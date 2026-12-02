@@ -1,6 +1,6 @@
 // The sidebar by unit of work, in two roles. The list (the default) has home spaces, workstreams
 // (~/.herdr/streams/<key>/stream.json, made by the workstreams skill's herdr-stream) and every other
-// checkout at one level, with a line under a row for each agent working or waiting on you. Clicking
+// checkout at one level, with a line under a row for each agent open in its spaces. Clicking
 // a row shows its space and stores the row in `shared` for the detail role (props { role: "detail" }),
 // which has the branches, ahead/behind, every agent and the actions.
 
@@ -530,17 +530,17 @@ export default class Workstreams extends View {
       });
   }
 
-  // Lines under a row for its agents that are working or waiting; idle ones are in the detail.
-  // The focused agent reads brighter rather than taking a highlight of its own.
+  // Lines under a row for every agent open in it, idle included, so the list doesn't shift as turns
+  // end. The focused agent reads brighter rather than taking a highlight of its own.
   agentLines(row, t, on) {
-    return row.agents.filter((a) => a.status !== "idle").map((a) => {
+    return row.agents.map((a) => {
       const who = row.kind === "ws" && this.wsRepo(row, a) === "home" ? "lead" : (a.program?.name ?? "").split(" ")[0];
       return h_flex().id(`ag-${a.address}`).h(22).flex_none().pl(18).pr(8).gap(6).items_center().rounded(6).text_size(12).cursor_pointer()
         .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
         .on_click(() => run("pane.focus", { pane: a.pane }))
         .when(Boolean(who), (el) => el.child(div().flex_none().text_color(t.dim).child(who)))
-        .child(div().flex_1().min_w(0).truncate().text_color(a.focused || a.status !== "working" ? t.foreground : t.muted).child(a.label))
-        .child(mark(t, a));
+        .child(div().flex_1().min_w(0).truncate().text_color(a.focused || a.status === "blocked" || a.status === "done" ? t.foreground : t.muted).child(a.label))
+        .child(mark(t, a, true));
     });
   }
 
