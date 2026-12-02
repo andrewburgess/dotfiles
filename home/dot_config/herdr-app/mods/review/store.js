@@ -352,20 +352,35 @@ export function repoWords(session, path = null) {
 export const where = (session, path) => repoWords(session, path);
 
 /**
- * Every draft comment, with its quoted lines, as one review message.
- * @returns `{ title, context, round }`, where round is what the history keeps once it is sent
+ * A session's draft comments as plain data the send dialog can pick from and turn into a
+ * message with `composeReview`.
+ * @returns `{ key, about, scope, label, items: [{ id, label, text, on, comment }] }`
  */
-export function reviewMessage(session, comments) {
+export function reviewDraft(session, comments) {
   const list = [...comments].sort((a, b) => a.path.localeCompare(b.path) || (a.from?.number ?? -1) - (b.from?.number ?? -1));
-  const parts = list.map((c) => {
-    if (c.whole) return `### ${c.path}, whole file (${describe(session, c.path)})\n\nComment: ${c.text}`;
+  const items = list.map((c) => {
+    const name = c.path.split("/").pop(), note = firstLine(c.text);
+    if (c.whole) return { id: c.id, label: `${name} · whole file · ${note}`, text: `### ${c.path}, whole file (${describe(session, c.path)})\n\nComment: ${c.text}`, on: true, comment: c };
     const span = c.from.number === c.to.number ? `line ${c.from.number}` : `lines ${c.from.number}-${c.to.number}`;
     const body = c.quote ?? `${String(c.from.number).padStart(5)} ${c.from.kind} ${c.from.text}`;
-    return `### ${c.path}, ${span}${c.since ? " (in the changes since the last review)" : ""}\n${body}\n\nComment: ${c.text}`;
+    return { id: c.id, label: `${name} · ${span} · ${note}`, text: `### ${c.path}, ${span}${c.since ? " (in the changes since the last review)" : ""}\n${body}\n\nComment: ${c.text}`, on: true, comment: c };
   });
-  const n = list.length, s = n > 1 ? "s" : "";
-  const context = `Code review of ${repoWords(session)}: ${session.scope?.words ?? "the shown changes"}. ${n} comment${s}. Line numbers are new-file numbers; "-" lines are removed.\n\n${parts.join("\n\n")}`;
-  const round = { id: `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, at: Date.now(), comments: list };
+  return { key: session.key, about: repoWords(session), scope: session.scope?.words ?? "the shown changes", label: "review", items };
+}
+
+/**
+ * The picked draft comments, with their quoted lines, as one review message.
+ * @param draft From `reviewDraft`
+ * @param ids The picked comment ids
+ * @returns `{ title, context, round }`, where round is what the history keeps once it is sent;
+ *   null when nothing is picked
+ */
+export function composeReview(draft, ids) {
+  const items = draft.items.filter((i) => ids.has(i.id));
+  if (!items.length) return null;
+  const n = items.length, s = n > 1 ? "s" : "";
+  const context = `Code review of ${draft.about}: ${draft.scope}. ${n} comment${s}. Line numbers are new-file numbers; "-" lines are removed.\n\n${items.map((i) => i.text).join("\n\n")}`;
+  const round = { id: `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, at: Date.now(), comments: items.map((i) => i.comment) };
   return { title: `Review · ${n} comment${s}`, context, round };
 }
 
@@ -464,9 +479,13 @@ export async function setThreadResolved(key, root, on, id, resolved) {
   return firstLine(r.stderr) || `gh exited ${r.code}`;
 }
 
-/** A review with no draft comments: what it is about, for a note or PR comments to go with. */
+/**
+ * A review with no draft comments: what it is about, for a note or PR comments to go with.
+ * @param session A session, or a `reviewDraft`
+ */
 export function generalMessage(session) {
-  return { title: "Review · general feedback", context: `This is about the code review of ${repoWords(session)}: ${session.scope?.words ?? "the shown changes"}.` };
+  const about = session.about ?? repoWords(session), scope = session.about ? session.scope : session.scope?.words ?? "the shown changes";
+  return { title: "Review · general feedback", context: `This is about the code review of ${about}: ${scope}.` };
 }
 
 /** A thread's state in a word: "resolved", "outdated" or "open". */

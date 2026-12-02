@@ -1,6 +1,6 @@
 // Adapted from herdr-reviewer by Vytas Gavelis, MIT License (LICENSE-herdr-reviewer).
 import { agents, focused, openOverlay, notify, shared, setShared } from "herdr";
-import { MOD, SENT, PENDING, SEND_TO, reviewMessage, remoteItems, generalMessage } from "./store.js";
+import { MOD, SENT, SEND_TO, reviewDraft, remoteItems, generalMessage } from "./store.js";
 
 /**
  * The agent a review goes to by default: the preferred address when it is in the space,
@@ -41,11 +41,13 @@ export function rememberTarget(repo, address) {
  * @param options.repo The review's `repoKey`, for the agent last picked for it
  * @param options.remote PR comments the person may add, from `remoteItems`; they go only when the person opts in
  * @param options.general The context only says what the review is about, so a note or PR comments must go with it
+ * @param options.drafts Draft comments the person picks from, from `reviewDraft`; the picked ones replace `context`
  * @returns "dialog" when the dialog opened, "none" otherwise
  */
-export function ask({ title, context, sent = null, agent, repo = null, remote = null, general = false }) {
+export function ask({ title, context, sent = null, agent, repo = null, remote = null, general = false, drafts = null }) {
   try {
-    openOverlay({ mod: MOD, kind: "dialog", width: 720, height: remote ? 660 : 600, props: { dialog: true, title, context, sent, agent: sendTarget(repo, agent)?.address ?? null, repo, remote, general } });
+    const height = 600 + (remote ? 60 : 0) + (drafts ? 40 : 0);
+    openOverlay({ mod: MOD, kind: "dialog", width: 720, height, props: { dialog: true, title, context, sent, agent: sendTarget(repo, agent)?.address ?? null, repo, remote, general, drafts } });
     return "dialog";
   } catch (e) {
     notify({ title: "Couldn't open the send dialog", body: String(e), level: "error" });
@@ -54,13 +56,12 @@ export function ask({ title, context, sent = null, agent, repo = null, remote = 
 }
 
 /**
- * Sends a session's draft comments as one review. They move to the session's history once
- * the dialog reports the send (see `settlePending`). With no drafts, the dialog sends general
- * feedback: the person's note and any PR comments they pick.
+ * Sends a session's draft comments as one review; the person picks which go. The sent ones move
+ * to the session's history once the dialog reports the send (see `settlePending`); the rest stay
+ * drafts. With none picked, the dialog sends general feedback: the person's note and any PR
+ * comments they pick.
  */
 export function submitReview(session, comments) {
-  if (!comments.length) { ask({ ...generalMessage(session), agent: session.agent, repo: session.repo, remote: remoteItems(session.remote), general: true }); return; }
-  const { title, context, round } = reviewMessage(session, comments);
-  setShared(PENDING, { key: session.key, at: Date.now(), round });
-  if (ask({ title, context, sent: SENT, agent: session.agent, repo: session.repo, remote: remoteItems(session.remote) }) === "none") setShared(PENDING, null);
+  const base = { ...generalMessage(session), agent: session.agent, repo: session.repo, remote: remoteItems(session.remote), general: true };
+  ask(comments.length ? { ...base, sent: SENT, drafts: reviewDraft(session, comments) } : base);
 }

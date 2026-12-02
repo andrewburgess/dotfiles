@@ -1,12 +1,17 @@
 // Adapted from herdr-reviewer by Vytas Gavelis, MIT License (LICENSE-herdr-reviewer).
 // The send dialog: this mod opened as a dialog overlay with props
-// { dialog: true, title, context, sent, agent, repo, remote }. The note and context go to the
+// { dialog: true, title, context, sent, agent, repo, remote, drafts }. The note and context go to the
 // chosen agent, in any space, as one message with `hc send`, only while that agent is idle; or
-// start Claude in the shown space. PR comments (`remote`) are added only when the person opts in.
+// start Claude in the shown space. Draft comments (`drafts`) start picked and replace the context;
+// PR comments (`remote`) are added only when the person opts in.
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, Popover } from "gpui-base";
 import { agents, spaces, focused, hc, run, notify, props, closeOverlay, theme, settings, setShared } from "herdr";
 import { pickAgent, rememberTarget } from "./ask.js";
+import { PENDING, composeReview } from "./store.js";
+
+/** A list the person picks from: `src` is `{ label, items: [{ id, label, text, on }] }`. */
+const pickList = (src, on) => src?.items?.length ? { src, on, open: false, picked: new Set(src.items.filter((i) => i.on).map((i) => i.id)) } : null;
 
 const busy = (a) => a?.status === "working" || a?.status === "blocked";
 /** The picker choice that starts Claude in the shown space. */
@@ -17,10 +22,9 @@ export class Dialog {
     const p = props() ?? {};
     this.context = String(p.context ?? ""); this.title = p.title ?? "";
     this.note = ""; this.pick = p.agent ?? START; this.explicit = false; this.error = null; this.sending = false; this.choosing = false; this.copied = false;
-    this.remote = p.remote?.items?.length ? p.remote : null; this.withRemote = false; this.remoteOpen = false;
-    this.picked = new Set((this.remote?.items ?? []).filter((i) => i.on).map((i) => i.id));
-    const short = Boolean(this.context) && !p.general;
-    this.input = TextareaState.new({ placeholder: p.general ? "Your feedback for the agent…" : this.context ? "Your note to the agent (optional)…" : "What do you want to ask?", rows: short ? 2 : 3 });
+    this.lists = { drafts: pickList(p.drafts, true), remote: pickList(p.remote, false) };
+    const general = p.general && !this.lists.drafts, short = Boolean(this.context) && !general;
+    this.input = TextareaState.new({ placeholder: general ? "Your feedback for the agent…" : this.context ? "Your note to the agent (optional)…" : "What do you want to ask?", rows: short ? 2 : 3 });
     this.input.set_auto_grow(short ? 2 : 3, short ? 4 : 6);
     this.input.on("change", (_e, cx) => { this.note = this.input.value(); this.error = null; cx.notify(); });
     this.input.on("submit", (e, cx) => { if (!e?.shift) this.send(cx); });
@@ -50,61 +54,85 @@ export class Dialog {
 
   choose(pick, cx) { this.pick = pick; this.explicit = true; this.error = null; this.choosing = false; cx.notify(); }
 
-  /** The picked PR comments as one block, or "" when the person hasn't opted in. */
-  remoteText() {
-    const items = this.withRemote ? (this.remote?.items ?? []).filter((i) => this.picked.has(i.id)) : [];
-    if (!items.length) return "";
-    return `Existing comments on ${this.remote.label} (${this.remote.url}), for context; some may already be addressed:\n\n${items.map((i) => i.text).join("\n\n")}`;
+  /** The picked items of a list, or none when the person left it out. */
+  pickedOf(name) {
+    const l = this.lists[name];
+    return l?.on ? l.src.items.filter((i) => l.picked.has(i.id)) : [];
   }
 
+  /** The picked draft comments as a review message, or null when none are picked. */
+  review() {
+    const l = this.lists.drafts;
+    return this.pickedOf("drafts").length ? composeReview(l.src, l.picked) : null;
+  }
+
+  /** The picked PR comments as one block, or "" when the person hasn't opted in. */
+  remoteText() {
+    const items = this.pickedOf("remote"), r = this.lists.remote?.src;
+    if (!items.length) return "";
+    return `Existing comments on ${r.label} (${r.url}), for context; some may already be addressed:\n\n${items.map((i) => i.text).join("\n\n")}`;
+  }
+
+  shownTitle() { return this.review()?.title ?? this.title; }
+
   /** Everything sent after the note. */
-  full() { return [this.context.trim(), this.remoteText()].filter(Boolean).join("\n\n"); }
+  full() { return [(this.review()?.context ?? this.context).trim(), this.remoteText()].filter(Boolean).join("\n\n"); }
 
   text() { return [this.note.trim(), this.full()].filter(Boolean).join("\n\n"); }
 
-  /** Include PR comments, and the list to pick which ones. */
-  remoteChooser(t) {
-    const items = this.remote.items, n = items.filter((i) => this.picked.has(i.id)).length;
+  /** Include a list's comments, and the list to pick which ones. */
+  chooser(t, name) {
+    const l = this.lists[name], items = l.src.items, n = items.filter((i) => l.picked.has(i.id)).length;
     const box = (on) => div().size(14).flex_none().flex().items_center().justify_center().rounded(4).border_1()
       .border_color(on ? t.accent : t.input).bg(on ? t.accent : "#00000000")
       .when(on, (e) => e.child(svg("mods/review/check.svg").size(10).text_color(t.background)));
     const toggle = (id) => (_e, cx) => {
-      if (this.picked.has(id)) this.picked.delete(id); else { this.picked.add(id); this.withRemote = true; }
+      if (l.picked.has(id)) l.picked.delete(id); else { l.picked.add(id); l.on = true; }
       this.error = null; cx.notify();
     };
     return v_flex().flex_none().gap(4)
       .child(h_flex().gap(6).items_center()
-        .child(h_flex().id("remote-include").h(26).px(6).gap(8).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
-          .on_click((_e, cx) => { this.withRemote = !this.withRemote; this.error = null; cx.notify(); })
-          .child(box(this.withRemote)).child(div().text_size(13).child(`Include ${this.remote.label} comments`)))
+        .child(h_flex().id(`${name}-include`).h(26).px(6).gap(8).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => { l.on = !l.on; this.error = null; cx.notify(); })
+          .child(box(l.on)).child(div().text_size(13).child(`Include ${l.src.label} comments`)))
         .child(div().text_size(12).text_color(t.dim).child(`${n} of ${items.length} picked`))
         .child(div().flex_1())
-        .child(div().id("remote-choose").h(24).px(6).flex().items_center().rounded(5).text_size(12).text_color(t.dim).cursor_pointer()
-          .hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click((_e, cx) => { this.remoteOpen = !this.remoteOpen; cx.notify(); })
-          .child(this.remoteOpen ? "Hide list" : "Choose…")))
-      .when(this.remoteOpen, (e) => e.child(v_flex().id("remote-items").max_h(150).overflow_y_scrollbar().p(4).rounded(8).border_1().border_color(t.border).bg(t.background)
-        .children(items.map((it) => h_flex().id(`remote-item-${it.id}`).h(26).flex_none().px(6).gap(8).items_center().rounded(5).cursor_pointer()
+        .child(div().id(`${name}-choose`).h(24).px(6).flex().items_center().rounded(5).text_size(12).text_color(t.dim).cursor_pointer()
+          .hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click((_e, cx) => { l.open = !l.open; cx.notify(); })
+          .child(l.open ? "Hide list" : "Choose…")))
+      .when(l.open, (e) => e.child(v_flex().id(`${name}-items`).max_h(150).overflow_y_scrollbar().p(4).rounded(8).border_1().border_color(t.border).bg(t.background)
+        .children(items.map((it) => h_flex().id(`${name}-item-${it.id}`).h(26).flex_none().px(6).gap(8).items_center().rounded(5).cursor_pointer()
           .hover((s) => s.bg(t.hover)).on_click(toggle(it.id))
-          .child(box(this.picked.has(it.id))).child(div().flex_1().min_w(0).truncate().text_size(13).child(it.label))))));
+          .child(box(l.picked.has(it.id))).child(div().flex_1().min_w(0).truncate().text_size(13).child(it.label))))));
+  }
+
+  /**
+   * Reports the send: the picked drafts become the pending review, so they move to the history
+   * and the unpicked ones stay drafts for another send.
+   */
+  markSent(review) {
+    if (review) setShared(PENDING, { key: this.lists.drafts.src.key, at: Date.now(), round: review.round });
+    if (props()?.sent) setShared(props().sent, Date.now());
   }
 
   send(cx) {
     const text = this.text(), agent = this.target();
     if (this.sending) return;
-    if (!text || (props()?.general && !this.note.trim() && !this.remoteText())) {
-      this.error = this.remote ? "Type a note or include PR comments" : "Type a note first"; cx.notify(); return;
+    if (!text || (props()?.general && !this.review() && !this.note.trim() && !this.remoteText())) {
+      this.error = this.lists.drafts || this.lists.remote ? "Type a note or pick comments to include" : "Type a note first"; cx.notify(); return;
     }
     if (!agent) { this.start(cx); return; }
     // Pasting into a busy agent's input can interleave with what it is doing; wait for idle.
     if (busy(agent)) { this.error = `${this.name(agent)} is ${agent.status}. Wait until it is idle, or pick another agent.`; cx.notify(); return; }
+    const review = this.review(), title = this.shownTitle();
     this.sending = true; this.error = null; cx.notify();
     cx.spawn(async (cx) => {
       const r = await hc(["send", agent.address, text]).catch((e) => ({ code: 1, stdout: "", stderr: String(e) }));
       this.sending = false;
       if (r.code === 0) {
         this.close();
-        notify({ title: `Sent to ${this.name(agent)}`, body: this.title || this.note.trim().slice(0, 80), level: "success" });
-        if (props()?.sent) setShared(props().sent, Date.now());
+        notify({ title: `Sent to ${this.name(agent)}`, body: title || this.note.trim().slice(0, 80), level: "success" });
+        this.markSent(review);
         if (this.explicit) rememberTarget(props()?.repo, agent.address);
         run("pane.focus", { terminal: agent.address });
       } else { this.error = (r.stderr || r.stdout).trim().slice(0, 300) || "hc send failed"; cx.notify(); }
@@ -113,12 +141,12 @@ export class Dialog {
 
   /** Starts Claude in a new tab of the shown space with the text as its first message. */
   start(cx) {
-    const f = focused(), text = this.text();
+    const f = focused(), text = this.text(), review = this.review();
     if (!f?.space) { this.error = "No space is shown"; cx.notify(); return; }
     this.close();
     if (this.explicit) rememberTarget(props()?.repo, null);
     run("tab.new", { space: f.space, argv: ["claude"], task: text });
-    if (props()?.sent) setShared(props().sent, Date.now());
+    this.markSent(review);
     notify({ title: "Started Claude with your review", level: "success" });
   }
 
@@ -158,7 +186,7 @@ export class Dialog {
       .size_full().min_h(0).p(18).gap(10).bg(t.popover).text_color(t.foreground).text_size(14)
       .child(h_flex().items_center().gap(8)
         .child(div().text_size(16).font_semibold().child("Send to agent"))
-        .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(t.dim).child(this.title))
+        .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(t.dim).child(this.shownTitle()))
         .child(div().text_size(12).text_color(t.dim).child("Esc")))
       .child(!groups.length
         ? div().text_size(13).text_color(t.muted).child("No agent is running. Send starts Claude in a new tab of this space with this text.")
@@ -167,7 +195,8 @@ export class Dialog {
           .child(Popover.new("to").open(this.choosing).on_open_change((open, cx) => { this.choosing = open; cx.notify(); })
             .trigger(agentBox(agent)).content(menu)))
       .child(Textarea.new(this.input).w_full().px(10).py(8).rounded(9).border_1().border_color(t.input).bg(t.background).text_size(14).text_color(t.foreground))
-      .when(Boolean(this.remote), (el) => el.child(this.remoteChooser(t)))
+      .when(Boolean(this.lists.drafts), (el) => el.child(this.chooser(t, "drafts")))
+      .when(Boolean(this.lists.remote), (el) => el.child(this.chooser(t, "remote")))
       .when(Boolean(full), (el) => el.child(v_flex().flex_1().min_h(100).gap(4)
         .child(h_flex().items_center().gap(6)
           .child(div().text_size(13).text_color(t.dim).child(`Sent after your note · ${lines.length} lines`))
