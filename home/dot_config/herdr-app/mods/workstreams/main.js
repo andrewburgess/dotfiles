@@ -352,6 +352,27 @@ function mark(t, a, idle = false) {
   return idle ? div().size(7).mx(3).flex_none().rounded(4).border(1.5).border_color(t.idle ?? t.dim) : none;
 }
 
+/** Opens the dialog that moves a tab's terminals into a workstream's home space. */
+const moveTab = (tab) => openOverlay({ mod: "workstreams", kind: "dialog", width: 380, height: 340, props: { moveTab: tab } });
+
+const pause = () => exec("sleep", ["0.25"]).catch(() => {});
+
+// Asks `test` until it holds, for about ten seconds: Herdr applies parks and adoptions after the core replies.
+async function until(test) {
+  for (let i = 0; i < 40; i++) {
+    if (await test()) return true;
+    await pause();
+  }
+  return false;
+}
+
+const spaceOfTab = (tab) => spaces().find((s) => s.tabs.some((x) => x.id === tab))?.id ?? null;
+
+async function labels(terminal) {
+  const r = await exec("hc", ["get", terminal]);
+  return r.code === 0 ? JSON.parse(r.stdout).labels ?? {} : {};
+}
+
 /** Opens the dialog that changes a workstream's title and issue. */
 const renameStream = (key) => openOverlay({ mod: "workstreams", kind: "dialog", width: 440, height: 260, props: { editStream: key } });
 
@@ -369,7 +390,8 @@ export default class Workstreams extends View {
   init(_props, cx) {
     const p = props() ?? {};
     if (p.newStream || p.editStream) return this.initPrompt(cx);
-    if (p.wsMenu) return this.initMenu(cx);
+    if (p.wsMenu || p.spMenu) return this.initMenu(cx);
+    if (p.moveTab) return this.initMove(cx);
     this.detail = p.role === "detail";
     this.streams = [];
     this.git = new Git();
@@ -775,8 +797,7 @@ export default class Workstreams extends View {
       .on_click(() => this.select(row))
       .on_mouse_down("right", () => {
         if (row.kind === "ws") return this.openMenu(row);
-        const s = row.space;
-        if (s) openOverlay({ mod: "menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: s.id } } });
+        if (row.space) this.openSpaceMenu(row);
       });
   }
 
@@ -788,6 +809,7 @@ export default class Workstreams extends View {
       return h_flex().id(`ag-${a.address}`).h(22).flex_none().pl(18).pr(8).gap(6).items_center().rounded(6).text_size(12).cursor_pointer()
         .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
         .on_click(() => run("pane.focus", { pane: a.pane }))
+        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); moveTab(a.tab); })
         .when(Boolean(who), (el) => el.child(div().flex_none().text_color(t.dim).child(who)))
         .child(div().flex_1().min_w(0).truncate().text_color(a.focused || waiting(a) ? t.foreground : t.muted).child(a.label))
         .child(mark(t, a, true));
@@ -976,12 +998,35 @@ export default class Workstreams extends View {
       space: this.spaceFor(row)?.id ?? null,
       home: row.spaces.find((x) => trim(x.folder) === st.home)?.id ?? null,
     };
-    const n = this.menuItems(p).length;
-    openOverlay({ mod: "workstreams", kind: "popup", width: 200, height: 10 + n * 31 + 9, props: p });
+    this.popMenu(p);
+  }
+
+  // Herdr's space menu (the shipped menu mod's items) plus moving the shown tab to a workstream.
+  openSpaceMenu(row) {
+    const s = row.space;
+    this.popMenu({ spMenu: s.id, git: row.g ? (row.g.linked ? "linked" : "main") : null, tab: s.tabs.find((x) => x.active)?.id ?? null });
+  }
+
+  popMenu(p) {
+    const list = this.menuItems(p);
+    const rules = list.filter((it) => it[3]?.rule).length;
+    openOverlay({ mod: "workstreams", kind: "popup", width: p.spMenu ? 220 : 200, height: 10 + list.length * 31 + rules * 9, props: p });
   }
 
   /** `[label, icon, action, opts]`; `opts.rule` draws a line above the item. */
   menuItems(p) {
+    if (p.spMenu) {
+      const id = p.spMenu;
+      const worktree = (action, size) => () => openOverlay({ mod: "worktree", kind: "dialog", ...size, props: { space: id, action } });
+      const small = { width: 440, height: 260 };
+      return [
+        ["Rename", "square-pen", () => run("space.rename", { id })],
+        ...(p.git ? [["New worktree", "git-branch", worktree("new", small)], ["Open worktree", "git-branch", worktree("open", { width: 560, height: 480 })]] : []),
+        ...(p.git === "linked" ? [["Remove worktree", "git-branch", worktree("remove", small)]] : []),
+        ...(p.tab ? [["Move tab to workstream…", "layers", () => moveTab(p.tab)]] : []),
+        ["Close", "x", () => run("space.close", { id }), { rule: true }],
+      ];
+    }
     const key = p.wsMenu;
     return [
       ["Rename…", "square-pen", () => renameStream(key)],
@@ -1033,6 +1078,92 @@ export default class Workstreams extends View {
           .on_click(() => this.choose(i))
           .child(svg(`mods/workspace-chrome/${icon}.svg`).size(14).flex_none().text_color(t.muted))
           .child(div().flex_1().child(label)))));
+  }
+
+  initMove(cx) {
+    this.streams = [];
+    this.moving = null;
+    this.error = null;
+    this.handle = cx.focus_handle();
+    this.handle.focus();
+    this.loadStreams(cx);
+  }
+
+  renderMove(t) {
+    const p = props();
+    const tab = spaces().flatMap((s) => s.tabs).find((x) => x.id === p.moveTab);
+    const from = spaceOfTab(p.moveTab);
+    const targets = this.streams.filter((st) => !spaces().some((s) => s.id === from && trim(s.folder) === st.home));
+    return v_flex().id("ws-move").track_focus(this.handle)
+      .on_key_down((e, cx) => { if (e.key === "escape" && !this.moving) { closeOverlay(p.overlay); cx.stop_propagation(); } })
+      .size_full().min_h(0).p(18).gap(10).bg(t.popover).text_color(t.foreground)
+      .child(h_flex().items_center().gap(8)
+        .child(div().flex_none().text_size(15).font_semibold().child("Move tab"))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(tab ? `“${tab.name}”` : "This tab is gone"))
+        .child(div().flex_none().text_size(11).text_color(t.dim).child("Esc")))
+      .child(div().text_size(11.5).text_color(t.dim).child("To a workstream's home space. Its agents keep running; their folders and sessions stay where they are."))
+      .child(v_flex().id("ws-move-list").flex_1().min_h(0).mx(-6).overflow_y_scrollbar().children(targets.length
+        ? targets.map((st) => h_flex().id(`mv-${st.key}`).h(30).flex_none().px(6).gap(6).items_center().rounded(6).text_size(12.5)
+          .when(!this.moving, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.move(p.moveTab, st, cx)))
+          .when(this.moving === st.key, (el) => el.bg(t.selected))
+          .when(Boolean(st.issue), (el) => el.child(div().flex_none().text_size(11.5).text_color(t.dim).child(String(st.issue?.number))))
+          .child(div().flex_1().min_w(0).truncate().child(st.title || st.key)))
+        : [div().px(6).text_size(12).text_color(t.dim).child("No workstreams yet.")]))
+      .child(h_flex().gap(8).items_center()
+        .child(div().flex_1().min_w(0).text_size(11.5).text_color(this.error ? t.blocked : t.dim).child(this.error ?? (this.moving ? "Moving…" : "")))
+        .child(button(t, "mv-cancel", "Cancel", () => { if (!this.moving) closeOverlay(p.overlay); })));
+  }
+
+  move(tabId, st, cx) {
+    this.moving = st.key;
+    this.error = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await this.moveTo(tabId, st);
+        closeOverlay(props().overlay);
+        return;
+      } catch (e) {
+        this.error = String(e?.message ?? e);
+      }
+      this.moving = null;
+      cx.notify();
+    });
+  }
+
+  /**
+   * Moves a tab's terminals to the workstream's home space: each is parked (its pane goes, it keeps
+   * running) and relabeled, and Herdr adopts it there as a tab. Splits come over as separate tabs.
+   */
+  async moveTo(tabId, st) {
+    const tab = spaces().flatMap((s) => s.tabs).find((x) => x.id === tabId);
+    const from = spaceOfTab(tabId);
+    const terms = panes().filter((x) => x.tab === tabId && x.terminal).map((x) => x.terminal);
+    if (!tab || !terms.length) throw new Error("That tab is gone or has no terminals.");
+    const had = spaces().some((s) => !s.machine && trim(s.folder) === st.home);
+    const out = await this.stream(["space", st.key, "--home"]);
+    if (out === null) throw new Error("Couldn't make the workstream's home space.");
+    const home = out.split("\n").pop();
+    if (!(await until(() => spaces().some((s) => s.id === home)))) throw new Error("The home space didn't show up.");
+    for (const term of terms) {
+      run("terminal.park", { terminal: term });
+      if (!(await until(async () => !(await labels(term))["herdr.space"]))) throw new Error(`${term} didn't park; it's still in its tab.`);
+      const r = await exec("hc", ["label", term, `herdr.space=${home}`]);
+      const there = r.code === 0 && await until(() => panes().some((x) => x.terminal === term && spaceOfTab(x.tab) === home));
+      if (!there) {
+        // Back where it came from, so a parked terminal isn't left without a pane.
+        await exec("hc", ["label", term, `herdr.space=${from}`]).catch(() => {});
+        throw new Error(`Couldn't move ${term}${r.code === 0 ? "" : `: ${r.stderr.trim()}`}`);
+      }
+    }
+    const moved = new Set(terms);
+    const homeTabs = spaces().find((s) => s.id === home)?.tabs ?? [];
+    const tabOf = (term) => panes().find((x) => x.terminal === term)?.tab;
+    if (tab.named) run("tab.rename", { id: tabOf(terms[0]), name: tab.name });
+    // A home made just now came with a shell tab nobody asked for.
+    if (!had) for (const x of homeTabs) if (!panes().some((pp) => pp.tab === x.id && moved.has(pp.terminal))) run("tab.close", { id: x.id, confirmed: true });
+    setShared(SELECTED, `ws:${st.key}`);
+    run("space.select", { id: home });
   }
 
   async syncStream(key) {
@@ -1258,7 +1389,8 @@ export default class Workstreams extends View {
   render() {
     const t = theme();
     if (props()?.newStream || props()?.editStream) return this.renderPrompt(t);
-    if (props()?.wsMenu) return this.renderMenu(t);
+    if (props()?.wsMenu || props()?.spMenu) return this.renderMenu(t);
+    if (props()?.moveTab) return this.renderMove(t);
     return this.detail ? this.renderDetail(t) : this.renderList(t);
   }
 }
