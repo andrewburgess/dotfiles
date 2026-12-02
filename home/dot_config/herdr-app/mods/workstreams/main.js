@@ -739,9 +739,9 @@ export default class Workstreams extends View {
 
   initPrompt(cx) {
     this.fields = {
-      key: InputState.new({ value: "", placeholder: "7376-stale-quotes" }),
-      issue: InputState.new({ value: "", placeholder: "7376 (optional)" }),
-      title: InputState.new({ value: "", placeholder: "From the issue when left empty" }),
+      key: InputState.new({ value: "" }),
+      issue: InputState.new({ value: "" }),
+      title: InputState.new({ value: "" }),
     };
     for (const f of Object.values(this.fields)) f.on("submit", (_e, cx) => this.submit(cx));
     this.fields.issue.on("change", (_e, cx) => { this.error = null; cx.notify(); });
@@ -787,8 +787,11 @@ export default class Workstreams extends View {
 
   renderPrompt(t) {
     const p = props();
-    const field = (label, state) => v_flex().gap(6)
-      .child(div().text_size(11.5).text_color(t.dim).child(label))
+    // Hints sit by the label, not in the box: the input's placeholder can't be dimmed and reads as a value.
+    const field = (label, hint, state) => v_flex().gap(6)
+      .child(h_flex().gap(6).items_baseline().min_w(0)
+        .child(div().flex_none().text_size(11.5).text_color(t.muted).child(label))
+        .child(div().min_w(0).truncate().text_size(11).text_color(t.dim).opacity(0.75).child(hint)))
       .child(Input.new(state).h(34).px(10).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12.8).text_color(t.foreground));
     const action = (id, text, primary, fn) => h_flex().id(id).h(32).px(14).items_center().rounded(8)
       .border_1().border_color(primary ? t.solid : t.input).bg(primary ? t.solid : t.raised)
@@ -800,10 +803,10 @@ export default class Workstreams extends View {
       .child(h_flex().items_center()
         .child(div().flex_1().text_size(15).font_semibold().child("New workstream"))
         .child(div().text_size(11).text_color(t.dim).child("Esc")))
-      .child(field("Key", this.fields.key))
+      .child(field("Key", "e.g. 7376-stale-quotes", this.fields.key))
       .child(h_flex().gap(10)
-        .child(div().w(120).flex_none().child(field("Issue", this.fields.issue)))
-        .child(div().flex_1().min_w(0).child(field("Title", this.fields.title))))
+        .child(div().w(120).flex_none().child(field("Issue", "optional", this.fields.issue)))
+        .child(div().flex_1().min_w(0).child(field("Title", "from the issue if empty", this.fields.title))))
       .child(div().text_size(11.5).text_color(this.error ? t.blocked : t.dim)
         .child(this.error ?? "Makes the home folder only. Add repos with the workstreams skill, which names branches the repo's way."))
       .child(h_flex().gap(8).justify_end()
