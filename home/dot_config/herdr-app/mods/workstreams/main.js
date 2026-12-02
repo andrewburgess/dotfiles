@@ -534,7 +534,7 @@ export default class Workstreams extends View {
   // end. The focused agent reads brighter rather than taking a highlight of its own.
   agentLines(row, t, on) {
     return row.agents.map((a) => {
-      const who = row.kind === "ws" && this.wsRepo(row, a) === "home" ? "lead" : (a.program?.name ?? "").split(" ")[0];
+      const who = row.kind === "ws" && this.wsRepo(row, a) === "home" ? "Lead" : (a.program?.name ?? "").split(" ")[0];
       return h_flex().id(`ag-${a.address}`).h(22).flex_none().pl(18).pr(8).gap(6).items_center().rounded(6).text_size(12).cursor_pointer()
         .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
         .on_click(() => run("pane.focus", { pane: a.pane }))
@@ -640,7 +640,7 @@ export default class Workstreams extends View {
         .when(a.focused, (el) => el.bg(t.selected))
         .hover((s) => s.bg(t.hover))
         .on_click(() => run("pane.focus", { pane: a.pane }))
-        .child(div().flex_none().text_color(t.dim).child(where === "home" ? "lead" : (a.program?.name ?? "").split(" ")[0]))
+        .child(div().flex_none().text_color(t.dim).child(where === "home" ? "Lead" : (a.program?.name ?? "").split(" ")[0]))
         .child(div().flex_1().min_w(0).truncate().text_color(a.status === "idle" ? t.muted : t.foreground).child(a.label))
         .when(Boolean(where) && where !== "home", (el) => el.child(div().flex_none().max_w(110).truncate().text_size(11).text_color(t.dim).child(where)))
         .child(mark(t, a, true));
