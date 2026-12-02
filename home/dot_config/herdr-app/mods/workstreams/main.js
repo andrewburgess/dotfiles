@@ -13,8 +13,8 @@ const SCRIPT = () => `${home()}/.claude/skills/workstreams/bin/herdr-stream`;
 const STREAMS = () => `${home()}/.herdr/streams`;
 /** Shared: the selected row's id, `ws:<key>` or `sp:<space id>`. */
 const SELECTED = "workstreams.selected";
-/** Shared: folders listed under Home instead of Checkouts. */
-const HOMES = "workstreams.homes";
+/** Shared: folder to "home" or "checkout", for spaces someone moved; it beats the defaults in `section`. */
+const PLACES = "workstreams.places";
 // Changes made outside Herdr (an editor's save, a commit in another app): looked for this
 // often, in repos on screen, while the window is in front.
 const FALLBACK = 60000;
@@ -67,9 +67,16 @@ function place(s, ps) {
   return ps.find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s.folder;
 }
 
-function homeFolders() {
-  const list = shared(HOMES);
-  return Array.isArray(list) ? list : [`${home()}/Projects/product`, `${home()}/.claude`];
+const moved = () => shared(PLACES) ?? {};
+
+/**
+ * Whether a loose space goes under Home or Checkouts: where someone moved its folder, else Home
+ * for product, ~/.claude and folders that aren't git repos.
+ * @param f The space's folder
+ * @param g Its git info: null when not a repo, undefined while unknown
+ */
+function section(f, g) {
+  return moved()[f] ?? ([`${home()}/Projects/product`, `${home()}/.claude`].includes(f) || g === null ? "home" : "checkout");
 }
 
 function duration(ms) {
@@ -97,7 +104,7 @@ function agentLabel(a, tab) {
 
 /**
  * Sorts spaces into rows. A space whose folder is in a workstream's home or one of its worktrees
- * joins that workstream; any other is a home (a folder in HOMES, or not a git repo) or a checkout.
+ * joins that workstream; any other is a home or a checkout (see `section`).
  * Checkouts of one repo sit together, its main checkout first.
  * @param streams Loaded stream.json files, each with its `home`
  * @param info Place key to git info (see Git), null when not a repo
@@ -105,7 +112,6 @@ function agentLabel(a, tab) {
  *   to the place whose git it shows, and (in a workstream) to its repo or "home"
  */
 function model(streams, info, sp, ps) {
-  const homes = new Set(homeFolders().map(trim));
   const wsRows = streams.map((st) => ({ id: `ws:${st.key}`, kind: "ws", stream: st, spaces: [], agents: [] }));
   const rowOf = new Map(), keyOf = new Map(), repoOf = new Map();
   const loose = [];
@@ -126,7 +132,7 @@ function model(streams, info, sp, ps) {
     if (!row) {
       const key = placeKey(s.machine, place(s, ps));
       const g = info[key];
-      row = { id: `sp:${s.id}`, kind: homes.has(f) || g === null ? "home" : "checkout", space: s, spaces: [s], key, g, agents: [] };
+      row = { id: `sp:${s.id}`, kind: section(f, g), space: s, spaces: [s], key, g, agents: [] };
       keyOf.set(s.id, key);
       loose.push(row);
     }
@@ -720,7 +726,6 @@ export default class Workstreams extends View {
     const s = row.space;
     const g = row.g;
     const isHome = row.kind === "home";
-    const homes = homeFolders();
     const f = trim(s.folder);
     return [
       this.kindLine(t, isHome ? "home" : g?.linked ? "worktree" : "checkout"),
@@ -732,7 +737,7 @@ export default class Workstreams extends View {
       h_flex().flex_none().gap(6).flex_wrap()
         .child(button(t, "sp-tab", "New tab", () => run("tab.new", { space: s.id, focus: true })))
         .child(button(t, "sp-home", isHome ? "Move to Checkouts" : "Move to Home", () => {
-          setShared(HOMES, isHome ? homes.filter((h) => trim(h) !== f) : [...homes, f]);
+          setShared(PLACES, { ...moved(), [f]: isHome ? "checkout" : "home" });
         }))
         .child(button(t, "sp-close", "Close space", () => run("space.close", { id: s.id }))),
       this.section(t, "Agents"),
