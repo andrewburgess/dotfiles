@@ -1,0 +1,406 @@
+#!/bin/bash
+# Workstream homes for the Herdr app: one folder per unit of work that groups its worktrees
+# across repositories. The `workstreams` Herdr mod reads the same stream.json files.
+# Written for macOS's /bin/bash 3.2: no associative arrays, and empty arrays expand guarded.
+set -euo pipefail
+
+STREAMS="${HERDR_STREAMS_DIR:-$HOME/.herdr/streams}"
+PROJECTS="${HERDR_PROJECTS_DIR:-$HOME/Projects}"
+ISSUE_REPO="popularlab/product"
+BEGIN_MARK="<!-- herdr-stream:worktrees (kept in sync; edits here are replaced) -->"
+END_MARK="<!-- /herdr-stream:worktrees -->"
+
+usage() {
+  cat <<'EOF'
+Usage: herdr-stream <command> [args]
+
+  new <key> [--title T] [--issue N] [--issue-repo O/R]
+            [--repo R]... [--branch B] [--base B] [--no-space]
+                                   Make a workstream home; with --repo, also a worktree
+                                   (and a Herdr space) per repository on --branch.
+  add <key> --repo R [--branch B] [--base B] [--no-space]
+                                   Add a repository's worktree. --branch defaults to the
+                                   workstream's branch.
+  attach <key> --path P            Add an existing checkout or worktree.
+  detach <key> --path P            Remove a checkout from the workstream (files untouched).
+  space <key> (--repo R | --home)  Print the Herdr space id for that folder, making the
+                                   space if there is none.
+  sync <key>                       Rewrite the AGENTS.md worktree list and Claude settings.
+  show <key> [--json]              The workstream and each worktree's current branch.
+  list [--json]                    All workstreams.
+  home <key>                       Print the home folder.
+  archive <key>                    Move the home to <streams>/.archive (worktrees untouched).
+
+Keys: lowercase letters, digits, '.', '_' and '-' (e.g. 7258-growthbook).
+Repositories are folders under ~/Projects. New branches start from origin/<base>, default
+the remote's HEAD branch, and get no upstream until pushed.
+EOF
+}
+
+die() { printf 'herdr-stream: %s\n' "$*" >&2; exit 1; }
+say() { printf '%s\n' "$*" >&2; }
+
+check_key() {
+  [[ ${1:-} =~ ^[a-z0-9][a-z0-9._-]*$ ]] || die "invalid key '${1:-}' (lowercase letters, digits, '.', '_', '-')"
+}
+home_of() { printf '%s/%s' "$STREAMS" "$1"; }
+meta_of() { printf '%s/%s/stream.json' "$STREAMS" "$1"; }
+need() { [ -f "$(meta_of "$1")" ] || die "no workstream '$1' (see: herdr-stream list)"; }
+
+# Replaces a file atomically with jq's output, so a reader never sees half a file.
+jq_write() {
+  local file=$1 tmp
+  shift
+  tmp=$(mktemp "$file.XXXXXX")
+  if jq "$@" >"$tmp"; then mv "$tmp" "$file"; else rm -f "$tmp"; die "couldn't update $file"; fi
+}
+
+# Same folder rules as the Herdr worktree mod, so both put a branch in the same place.
+worktrees_root() {
+  if [ -n "${HERDR_WORKTREES_DIR:-}" ]; then printf '%s' "${HERDR_WORKTREES_DIR%/}"; return; fi
+  local settings="${HERDR_APP_HOME:-$HOME/.config/herdr-app}/settings.json" dir=""
+  [ -f "$settings" ] && dir=$(jq -r '.worktrees.directory // empty' "$settings" 2>/dev/null || true)
+  [ -n "$dir" ] || dir="$HOME/.herdr/worktrees"
+  case $dir in "~") dir=$HOME ;; "~/"*) dir="$HOME/${dir#"~/"}" ;; esac
+  printf '%s' "${dir%/}"
+}
+slug() {
+  local s
+  s=$(perl -CSA -MUnicode::Normalize -e '$_ = NFC(shift); s/[^\p{L}\p{M}\p{N}._-]+/-/g; s/^-+|-+$//g; print' "$1")
+  [ -n "$s" ] || die "branch '$1' has no characters usable in a folder name"
+  printf '%s' "$s"
+}
+
+abs_dir() { (cd "$1" 2>/dev/null && pwd -P) || die "no such folder: $1"; }
+common_dir() { git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null; }
+# A repository's name from its git folder, as the spaces sidebar names it.
+repo_name_of() {
+  local common
+  common=$(common_dir "$1") || die "$1 is not a git checkout"
+  case $common in */.git) basename "${common%/.git}" ;; */.bare) basename "${common%/.bare}" ;; *) basename "${common%.git}" ;; esac
+}
+repo_dir() {
+  local d="$PROJECTS/$1"
+  git -C "$d" rev-parse --git-dir >/dev/null 2>&1 || die "$d is not a git checkout"
+  printf '%s' "$d"
+}
+default_base() {
+  local head
+  head=$(git -C "$1" symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null || true)
+  [ -n "$head" ] || die "$1 has no origin/HEAD; pass --base"
+  printf '%s' "${head#origin/}"
+}
+
+# Prints the worktree path for `branch` in `repo`, creating it when missing: from the local
+# branch, else the remote branch (tracking it), else a new branch off origin/<base>.
+make_worktree() {
+  local repo=$1 branch=$2 base=${3:-} d path
+  d=$(repo_dir "$repo")
+  path="$(worktrees_root)/$repo/$(slug "$branch")"
+  if [ -e "$path" ]; then
+    [ "$(common_dir "$path" || true)" = "$(common_dir "$d")" ] || die "$path exists but isn't a worktree of $repo"
+    say "Using the existing worktree $path"
+  elif git -C "$d" show-ref --verify --quiet "refs/heads/$branch"; then
+    git -C "$d" worktree add "$path" "$branch" >&2
+  elif git -C "$d" ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
+    git -C "$d" fetch --quiet origin "$branch" >&2
+    git -C "$d" worktree add --track -b "$branch" "$path" "origin/$branch" >&2
+  else
+    [ -n "$base" ] || base=$(default_base "$d")
+    git -C "$d" fetch --quiet origin "$base" >&2
+    # --no-track: a new branch must not take origin/<base> as its upstream.
+    git -C "$d" worktree add --no-track -b "$branch" "$path" "origin/$base" >&2
+  fi
+  abs_dir "$path"
+}
+
+# The Herdr space whose folder is `path`, or nothing (also when the app isn't reachable).
+find_space() {
+  command -v herdr-app >/dev/null 2>&1 || return 0
+  herdr-app ls 2>/dev/null | jq -r --arg f "$1" '[.spaces[]? | select(.folder == $f) | .id][0] // empty' 2>/dev/null || true
+}
+# Prints the space id for `path`, making an unfocused space named `name` when there is none.
+ensure_space() {
+  local path=$1 name=$2 id
+  id=$(find_space "$path")
+  if [ -z "$id" ]; then
+    command -v herdr-app >/dev/null 2>&1 || { say "herdr-app isn't installed; no space made for $path"; return 0; }
+    local out
+    out=$(herdr-app do space.new --name "$name" --folder "$path" --focus false 2>&1) || { say "Couldn't make a space for $path: $out"; return 0; }
+    id=$(find_space "$path")
+    [ -n "$id" ] || { say "Made a space for $path but couldn't find it: $out"; return 0; }
+  fi
+  printf '%s\n' "$id"
+}
+space_name() {
+  local key=$1 label=$2 n
+  n=$(jq -r '.issue.number // empty' "$(meta_of "$key")")
+  if [ -n "$n" ]; then printf '%s #%s' "$label" "$n"; else printf '%s %s' "$label" "$key"; fi
+}
+
+attach_path() {
+  local key=$1 path repo
+  path=$(abs_dir "$2")
+  repo=$(repo_name_of "$path")
+  if jq -e --arg p "$path" 'any(.worktrees[]; .path == $p)' "$(meta_of "$key")" >/dev/null; then
+    say "$path is already in $key"
+  else
+    jq_write "$(meta_of "$key")" --arg r "$repo" --arg p "$path" '.worktrees += [{repo: $r, path: $p}]' "$(meta_of "$key")"
+    say "Added $repo ($path) to $key"
+  fi
+}
+
+worktree_block() {
+  local meta=$1
+  printf '%s\n' "$BEGIN_MARK"
+  if [ "$(jq '.worktrees | length' "$meta")" -gt 0 ]; then
+    jq -r '.worktrees[] | "- \(.repo): \(.path)"' "$meta"
+  else
+    printf '%s\n' "- None yet. Add one with: herdr-stream add <key> --repo <repo>"
+  fi
+  printf '%s\n' "$END_MARK"
+}
+
+write_agents() {
+  local key=$1 home meta title n irepo heading issue_line
+  home=$(home_of "$key")
+  meta=$(meta_of "$key")
+  title=$(jq -r '.title' "$meta")
+  n=$(jq -r '.issue.number // empty' "$meta")
+  irepo=$(jq -r '.issue.repo // empty' "$meta")
+  heading=$title
+  issue_line=""
+  if [ -n "$n" ]; then
+    heading="#$n $title"
+    issue_line="- This workstream tracks https://github.com/$irepo/issues/$n."
+    [ "$irepo" = "$ISSUE_REPO" ] && issue_line="$issue_line Read \`$PROJECTS/product/AGENTS.md\` for repository ownership and issue conventions."
+  fi
+  {
+    cat <<EOF
+# $heading
+
+You're in this workstream's home folder, inside the Herdr app (herdr-app). Each repository has its own worktree;
+this folder only holds notes and coordinates them. It is not a git repository.
+
+## Start
+
+- When \`\$HC_TERMINAL_ID\` is set, rename your Herdr tab to what you're working on now, and again when that changes:
+
+  \`\`\`sh
+  herdr-app do tab.rename --id "\$(herdr-app ls | jq -r --arg t "\$HC_TERMINAL_ID" '.spaces[].tabs[] | select(any(.terminals[]; .terminal == \$t)) | .id')" --name "<short description>"
+  \`\`\`
+
+- Read \`.context/notes.md\` before acting, and add to it when a decision or next step changes.
+EOF
+    [ -z "$issue_line" ] || printf '%s\n' "$issue_line"
+    printf '\n## Worktrees\n\n'
+    worktree_block "$meta"
+    cat <<'EOF'
+
+Read a repository's AGENTS.md or CLAUDE.md before changing code there. Change code, run tests and commit inside its
+worktree, never here. Start workers in the worktree they change.
+EOF
+  } >"$home/AGENTS.md"
+}
+
+cmd_sync() {
+  local key=$1 home meta agents block tmp settings
+  check_key "$key"; need "$key"
+  home=$(home_of "$key"); meta=$(meta_of "$key"); agents="$home/AGENTS.md"
+  if [ ! -f "$agents" ]; then
+    write_agents "$key"
+  else
+    block=$(mktemp); tmp=$(mktemp)
+    worktree_block "$meta" >"$block"
+    if grep -qF "$BEGIN_MARK" "$agents" && grep -qF "$END_MARK" "$agents"; then
+      awk -v begin="$BEGIN_MARK" -v end="$END_MARK" -v file="$block" '
+        $0 == begin { while ((getline line < file) > 0) print line; skip = 1; next }
+        $0 == end { skip = 0; next }
+        !skip { print }' "$agents" >"$tmp"
+    else
+      { cat "$agents"; printf '\n## Worktrees\n\n'; cat "$block"; } >"$tmp"
+    fi
+    mv "$tmp" "$agents"
+    rm -f "$block"
+  fi
+  [ -f "$home/CLAUDE.md" ] || printf '@AGENTS.md\n' >"$home/CLAUDE.md"
+  mkdir -p "$home/.claude"
+  settings="$home/.claude/settings.local.json"
+  [ -f "$settings" ] || printf '{}\n' >"$settings"
+  # Only these two keys are the script's; anything else in the file is kept.
+  jq_write "$settings" --slurpfile m "$meta" '
+    .permissions.additionalDirectories = [$m[0].worktrees[].path]
+    | .env.CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD = "1"' "$settings"
+}
+
+cmd_new() {
+  local key=${1:-}; shift || true
+  check_key "$key"
+  local title="" issue="" irepo=$ISSUE_REPO branch="" base="" nospace=0 repos=()
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --title) title=${2:?--title needs a value}; shift 2 ;;
+      --issue) issue=${2:?--issue needs a number}; shift 2 ;;
+      --issue-repo) irepo=${2:?--issue-repo needs owner/name}; shift 2 ;;
+      --repo) repos+=("${2:?--repo needs a name}"); shift 2 ;;
+      --branch) branch=${2:?--branch needs a name}; shift 2 ;;
+      --base) base=${2:?--base needs a branch}; shift 2 ;;
+      --no-space) nospace=1; shift ;;
+      *) die "new: unknown argument $1" ;;
+    esac
+  done
+  [ -z "$issue" ] || [[ $issue =~ ^[0-9]+$ ]] || die "--issue must be a number"
+  [ ${#repos[@]} -eq 0 ] || [ -n "$branch" ] || die "--repo needs --branch (name it the way the repository's conventions say)"
+  local home meta
+  home=$(home_of "$key"); meta=$(meta_of "$key")
+  [ ! -e "$home" ] || die "$home already exists"
+  if [ -z "$title" ] && [ -n "$issue" ]; then
+    title=$(gh issue view "$issue" -R "$irepo" --json title -q .title 2>/dev/null || true)
+    [ -n "$title" ] || say "Couldn't read issue $irepo#$issue's title; using the key"
+  fi
+  [ -n "$title" ] || title=$key
+  mkdir -p "$home/.context"
+  [ -f "$home/.context/notes.md" ] || printf '# Notes\n' >"$home/.context/notes.md"
+  printf '{}\n' >"$meta"
+  jq_write "$meta" --arg k "$key" --arg t "$title" --arg n "$issue" --arg r "$irepo" --arg b "$branch" \
+    --arg c "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
+    {key: $k, title: $t,
+     issue: (if $n == "" then null else {repo: $r, number: ($n | tonumber)} end),
+     branch: (if $b == "" then null else $b end),
+     created: $c, worktrees: []}' "$meta"
+  write_agents "$key"
+  cmd_sync "$key"
+  say "Made $home"
+  local r
+  for r in ${repos[@]+"${repos[@]}"}; do
+    if [ $nospace -eq 1 ]; then
+      cmd_add "$key" --repo "$r" --branch "$branch" ${base:+--base "$base"} --no-space >/dev/null
+    else
+      cmd_add "$key" --repo "$r" --branch "$branch" ${base:+--base "$base"} >/dev/null
+    fi
+  done
+  printf '%s\n' "$home"
+}
+
+cmd_add() {
+  local key=${1:-}; shift || true
+  check_key "$key"; need "$key"
+  local repo="" branch="" base="" nospace=0
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --repo) repo=${2:?--repo needs a name}; shift 2 ;;
+      --branch) branch=${2:?--branch needs a name}; shift 2 ;;
+      --base) base=${2:?--base needs a branch}; shift 2 ;;
+      --no-space) nospace=1; shift ;;
+      *) die "add: unknown argument $1" ;;
+    esac
+  done
+  [ -n "$repo" ] || die "add: --repo is required"
+  [ -n "$branch" ] || branch=$(jq -r '.branch // empty' "$(meta_of "$key")")
+  [ -n "$branch" ] || die "add: --branch is required (this workstream has no default branch)"
+  local path
+  path=$(make_worktree "$repo" "$branch" "$base")
+  attach_path "$key" "$path"
+  cmd_sync "$key"
+  [ $nospace -eq 1 ] || ensure_space "$path" "$(space_name "$key" "$repo")" >/dev/null
+  printf '%s\n' "$path"
+}
+
+cmd_attach() {
+  local key=${1:-}; shift || true
+  check_key "$key"; need "$key"
+  [ "${1:-}" = "--path" ] && [ -n "${2:-}" ] || die "attach: --path is required"
+  attach_path "$key" "$2"
+  cmd_sync "$key"
+}
+
+cmd_detach() {
+  local key=${1:-}; shift || true
+  check_key "$key"; need "$key"
+  [ "${1:-}" = "--path" ] && [ -n "${2:-}" ] || die "detach: --path is required"
+  local path=$2
+  [ ! -d "$path" ] || path=$(abs_dir "$path")
+  jq -e --arg p "$path" 'any(.worktrees[]; .path == $p)' "$(meta_of "$key")" >/dev/null || die "$path isn't in $key"
+  jq_write "$(meta_of "$key")" --arg p "$path" '.worktrees |= map(select(.path != $p))' "$(meta_of "$key")"
+  cmd_sync "$key"
+  say "Removed $path from $key (the worktree itself is untouched)"
+}
+
+cmd_space() {
+  local key=${1:-}; shift || true
+  check_key "$key"; need "$key"
+  local path label
+  case ${1:-} in
+    --home) path=$(home_of "$key"); label=home ;;
+    --repo)
+      [ -n "${2:-}" ] || die "space: --repo needs a name"
+      path=$(jq -r --arg r "$2" '[.worktrees[] | select(.repo == $r) | .path][0] // empty' "$(meta_of "$key")")
+      [ -n "$path" ] || die "$key has no worktree for $2"
+      label=$2 ;;
+    *) die "space: pass --repo <name> or --home" ;;
+  esac
+  ensure_space "$path" "$(space_name "$key" "$label")"
+}
+
+cmd_show() {
+  local key=${1:-} json=${2:-}
+  check_key "$key"; need "$key"
+  local meta tmp p b
+  meta=$(meta_of "$key")
+  tmp=$(mktemp)
+  : >"$tmp"
+  while IFS= read -r p; do
+    if [ -d "$p" ]; then b=$(git -C "$p" branch --show-current 2>/dev/null || true); else b=""; fi
+    jq -n --arg p "$p" --arg b "$b" --argjson e "$([ -d "$p" ] && echo true || echo false)" '{path: $p, current: $b, exists: $e}' >>"$tmp"
+  done < <(jq -r '.worktrees[].path' "$meta")
+  local full
+  full=$(jq --arg h "$(home_of "$key")" --slurpfile live "$tmp" '
+    . + {home: $h} | .worktrees |= map(. as $w | . + ($live | map(select(.path == $w.path)) | first | {current, exists}))' "$meta")
+  rm -f "$tmp"
+  if [ "$json" = "--json" ]; then printf '%s\n' "$full"; return; fi
+  printf '%s\n' "$full" | jq -r '
+    (if .issue then "#\(.issue.number) " else "" end) + .title,
+    "home: \(.home)",
+    (if (.worktrees | length) == 0 then "no worktrees" else
+      (.worktrees[] | "  \(.repo)  \(if .exists then (.current | if . == "" then "(detached)" else . end) else "(missing)" end)  \(.path)") end)'
+}
+
+cmd_list() {
+  local f found=()
+  if [ -d "$STREAMS" ]; then
+    for f in "$STREAMS"/*/stream.json; do [ -f "$f" ] && found+=("$f"); done
+  fi
+  if [ "${1:-}" = "--json" ]; then
+    if [ ${#found[@]} -eq 0 ]; then printf '[]\n'; else jq -s '.' "${found[@]}"; fi
+    return
+  fi
+  [ ${#found[@]} -gt 0 ] || { say "No workstreams in $STREAMS"; return 0; }
+  jq -r '"\(.key)\t\(if .issue then "#\(.issue.number) " else "" end)\(.title)\t\(.worktrees | length) worktree(s)"' "${found[@]}"
+}
+
+cmd_archive() {
+  local key=${1:-}
+  check_key "$key"; need "$key"
+  local dest
+  dest="$STREAMS/.archive/$key-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$STREAMS/.archive"
+  mv "$(home_of "$key")" "$dest"
+  say "Archived $key to $dest. Its worktrees and spaces are untouched."
+}
+
+cmd=${1:-}
+shift || true
+case $cmd in
+  new) cmd_new "$@" ;;
+  add) cmd_add "$@" ;;
+  attach) cmd_attach "$@" ;;
+  detach) cmd_detach "$@" ;;
+  space) cmd_space "$@" ;;
+  sync) check_key "${1:-}"; cmd_sync "$1" ;;
+  show) cmd_show "$@" ;;
+  list) cmd_list "$@" ;;
+  home) check_key "${1:-}"; need "$1"; home_of "$1"; printf '\n' ;;
+  archive) cmd_archive "$@" ;;
+  -h | --help | help | "") usage ;;
+  *) die "unknown command '$cmd' (see: herdr-stream --help)" ;;
+esac
