@@ -1,0 +1,819 @@
+// The sidebar by unit of work, in two roles. The list (the default) has home spaces, workstreams
+// (~/.herdr/streams/<key>/stream.json, made by the workstreams skill's herdr-stream) and every other
+// checkout at one level, with a line under a row for each agent working or waiting on you. Clicking
+// a row shows its space and stores the row in `shared` for the detail role (props { role: "detail" }),
+// which has the branches, ahead/behind, every agent and the actions.
+
+import { View, div, svg } from "gpui-kit";
+import { v_flex, h_flex, ScrollHandle, InputState, Input } from "gpui-base";
+import { spaces, panes, agents, run, exec, home, checking, readTextFile, pickFolder, openOverlay, closeOverlay, props, theme, settings, shared, setShared, watchFolder, window, layout, notify } from "herdr";
+import { openItem } from "./open-item.js";
+
+const SCRIPT = () => `${home()}/.claude/skills/workstreams/bin/herdr-stream`;
+const STREAMS = () => `${home()}/.herdr/streams`;
+/** Shared: the selected row's id, `ws:<key>` or `sp:<space id>`. */
+const SELECTED = "workstreams.selected";
+/** Shared: folders listed under Home instead of Checkouts. */
+const HOMES = "workstreams.homes";
+// Changes made outside Herdr (an editor's save, a commit in another app): looked for this
+// often, in repos on screen, while the window is in front.
+const FALLBACK = 60000;
+// Places looked at together (two git runs each); more at once runs out of the app's open
+// files when started from the Dock, or past core's 16 running execs.
+const AT_ONCE = 6;
+// Git's own churn under .git that moves no branch or count. Git LFS writes lfs/tmp whenever
+// another panel's `git status` runs its filter, so reacting to it would loop.
+const CHURN = /^\/?(objects|logs|lfs)(\/|$)/;
+const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
+const RAIL_CELL = 32;
+
+function find(node, id) {
+  if (node?.id === id) return node;
+  for (const child of node?.children ?? []) {
+    const found = find(child, id);
+    if (found) return found;
+  }
+  return null;
+}
+
+// The sidebar's rail goes by its width, not a flag: dragging its edge narrows it too.
+const narrow = () => (find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
+
+// To the rail (on macOS wide enough for the traffic lights), or back to the width it had.
+function toggleSidebar() {
+  const width = find(layout(), "sidebar")?.size?.px;
+  if (!narrow()) setShared("sidebar.width", width);
+  // Mods edited before the rail went by width still read the flag.
+  setShared("sidebar.collapsed", !narrow());
+  run("layout.resize", { id: "sidebar", px: narrow() ? (shared("sidebar.width") ?? 268) : window()?.platform === "macos" ? 76 : 44 });
+}
+
+const trim = (path) => (path ?? "").replace(/\/+$/, "");
+const base = (path) => trim(path).split("/").pop();
+const inside = (path, dir) => path === dir || path.startsWith(`${dir}/`);
+const placeKey = (machine, path) => JSON.stringify([machine ?? null, path]);
+// A repo's name from its git folder: the folder holding .git, a bare repo's own name, or
+// the folder holding a hidden bare repo (<project>/.bare).
+const repoName = (common) => {
+  if (common.endsWith("/.git")) return base(common.slice(0, -5));
+  const own = base(common);
+  return own === ".bare" ? base(common.slice(0, -own.length - 1)) : own.replace(/\.git$/, "");
+};
+const tilde = (path) => (path.startsWith(home()) ? `~${path.slice(home().length)}` : path);
+
+// Where a space is now: its first terminal's live folder, else where it was made.
+function place(s, ps) {
+  const tabs = new Set((s.tabs ?? []).map((c) => c.id));
+  return ps.find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s.folder;
+}
+
+function homeFolders() {
+  const list = shared(HOMES);
+  return Array.isArray(list) ? list : [`${home()}/Projects/product`, `${home()}/.claude`];
+}
+
+function duration(ms) {
+  const m = Math.floor(ms / 60000);
+  if (m < 1) return "<1m";
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  return h < 24 ? `${h}h` : `${Math.floor(h / 24)}d`;
+}
+
+// Drops what an agent puts before its title: a status glyph or spinner and the separator after it,
+// and Codex's blinking "[ ! ] " mark. Stops at a bracket, quote or emoji (same rule as my-agents).
+const clean = (s) => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]️?(?=\s)|(?!(?:\p{Emoji}️|[#*]⃣))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
+
+/**
+ * What an agent is doing, for its line: the tab's name when someone (or the agent) named it,
+ * else the agent's own title when it says more than the program's name or a path.
+ */
+function agentLabel(a, tab) {
+  if (tab?.named) return tab.name;
+  const live = clean(a.title);
+  const path = /^[~/]/.test((a.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
+  return live && !path && live !== a.program?.name && live.toLowerCase() !== a.program?.key ? live : a.program?.name || a.tab_name || "";
+}
+
+/**
+ * Sorts spaces into rows. A space whose folder is in a workstream's home or one of its worktrees
+ * joins that workstream; any other is a home (a folder in HOMES, or not a git repo) or a checkout.
+ * Checkouts of one repo sit together, its main checkout first.
+ * @param streams Loaded stream.json files, each with its `home`
+ * @param info Place key to git info (see Git), null when not a repo
+ * @returns `{ homes, streams, checkouts, rowOf, keyOf, repoOf }`: rows, then space id to its row,
+ *   to the place whose git it shows, and (in a workstream) to its repo or "home"
+ */
+function model(streams, info, sp, ps) {
+  const homes = new Set(homeFolders().map(trim));
+  const wsRows = streams.map((st) => ({ id: `ws:${st.key}`, kind: "ws", stream: st, spaces: [], agents: [] }));
+  const rowOf = new Map(), keyOf = new Map(), repoOf = new Map();
+  const loose = [];
+  for (const s of sp) {
+    const f = trim(s.folder);
+    let row = null;
+    if (!s.machine) {
+      for (const r of wsRows) {
+        const w = r.stream.worktrees.find((x) => inside(f, x.path));
+        if (!w && !inside(f, r.stream.home)) continue;
+        row = r;
+        r.spaces.push(s);
+        repoOf.set(s.id, w ? w.repo : "home");
+        if (w) keyOf.set(s.id, placeKey(null, w.path));
+        break;
+      }
+    }
+    if (!row) {
+      const key = placeKey(s.machine, place(s, ps));
+      const g = info[key];
+      row = { id: `sp:${s.id}`, kind: homes.has(f) || g === null ? "home" : "checkout", space: s, spaces: [s], key, g, agents: [] };
+      keyOf.set(s.id, key);
+      loose.push(row);
+    }
+    rowOf.set(s.id, row);
+  }
+  const groups = new Map();
+  for (const r of loose.filter((x) => x.kind === "checkout")) {
+    const k = r.g?.repo ?? r.id;
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(r);
+  }
+  const checkouts = [...groups.values()].flatMap((g) => g.sort((x, y) => Number(Boolean(x.g?.linked)) - Number(Boolean(y.g?.linked))));
+  const tabs = new Map(sp.flatMap((s) => s.tabs.map((t) => [t.id, t])));
+  for (const a of agents()) {
+    const r = rowOf.get(a.space);
+    if (r) r.agents.push({ ...a, label: agentLabel(a, tabs.get(a.tab)), changedAt: tabs.get(a.tab)?.changed_at ?? null });
+  }
+  return { homes: loose.filter((x) => x.kind === "home"), streams: wsRows, checkouts, rowOf, keyOf, repoOf };
+}
+
+/** Most urgent agent in a row, or null. */
+const topAgent = (row) => row.agents.reduce((best, a) => ((RANK[a.status] ?? 0) > (RANK[best?.status] ?? 0) ? a : best), null);
+
+// Both runs, finished: a place isn't done while one of its runs still holds a slot.
+async function both(a, b) {
+  const done = await Promise.allSettled([a, b]);
+  const failed = done.find((d) => d.status === "rejected");
+  if (failed) throw failed.reason;
+  return done.map((d) => d.value);
+}
+
+/**
+ * Branch and ahead/behind for the places on screen, read from refs only (never the work tree),
+ * looked at again when a repo's refs change, an agent's turn or a command in it ends, or FALLBACK passes.
+ */
+class Git {
+  constructor() {
+    this.info = {}; // place key -> { name, branch, ahead, behind, repo, linked }, null: not a repo, undefined: looking
+    this.checked = {};
+    this.unsure = new Set(); // places git couldn't answer for yet
+    this.pending = new Set();
+    this.watching = new Map(); // repo's git folder -> its pending watch
+    this.refreshing = false;
+  }
+
+  /**
+   * @param keys Places on screen
+   * @param finished Places where an agent's turn or a command just ended
+   */
+  tick(keys, finished, cx) {
+    const want = new Set(keys);
+    for (const k of Object.keys(this.info)) if (!want.has(k)) {
+      delete this.info[k];
+      delete this.checked[k];
+      this.unsure.delete(k);
+    }
+    const repos = new Set(Object.values(this.info).filter(Boolean).map((g) => g.repo));
+    for (const [repo, w] of this.watching) if (!repos.has(repo)) {
+      this.watching.delete(repo);
+      w.cancel();
+    }
+    const due = new Set([...want].filter((k) => !(k in this.info)));
+    for (const k of finished) if (want.has(k)) {
+      const repo = this.info[k]?.repo;
+      due.add(k);
+      if (repo) for (const o of want) if (this.info[o]?.repo === repo) due.add(o);
+    }
+    if (window()?.active) {
+      const now = Date.now();
+      for (const k of want) if ((this.info[k] || this.unsure.has(k)) && now - (this.checked[k] ?? 0) > FALLBACK) due.add(k);
+    }
+    if (due.size) this.refresh(due, cx);
+  }
+
+  // One look at a time, each place once however often it was asked for meanwhile.
+  refresh(keys, cx) {
+    for (const k of keys) this.pending.add(k);
+    if (this.refreshing) return;
+    this.refreshing = true;
+    cx.spawn(async (cx) => {
+      while (this.pending.size) {
+        const batch = [...this.pending];
+        this.pending.clear();
+        let next = 0;
+        await Promise.all(Array.from({ length: Math.min(AT_ONCE, batch.length) }, async () => {
+          while (next < batch.length) await this.check(batch[next++], cx);
+        }));
+      }
+      this.refreshing = false;
+      cx.notify();
+    });
+  }
+
+  async check(key, cx) {
+    const [on, cwd] = JSON.parse(key);
+    if (!(key in this.info)) this.info[key] = undefined;
+    this.checked[key] = Date.now();
+    this.unsure.delete(key);
+    try {
+      // Two reads: a folder name may itself contain a newline.
+      const [top, common] = await both(
+        exec("git", ["rev-parse", "--path-format=absolute", "--show-toplevel"], { cwd, on }),
+        exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, on }),
+      );
+      if (top.code !== 0 || common.code !== 0) {
+        // Only git's own "no" is remembered as no repo; anything else is asked again.
+        if (/not a git repository/i.test(top.code !== 0 ? top.stderr : common.stderr)) this.info[key] = null;
+        else this.unsure.add(key);
+        return;
+      }
+      const repo = common.stdout.replace(/\n$/, ""), dir = top.stdout.replace(/\n$/, "");
+      const [branch, counts] = await both(
+        exec("git", ["symbolic-ref", "-q", "HEAD"], { cwd, on }),
+        exec("git", ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"], { cwd, on }),
+      );
+      const [ahead, behind] = counts.code === 0 ? counts.stdout.trim().split(/\s+/).map(Number) : [0, 0];
+      this.info[key] = {
+        name: repoName(repo),
+        branch: branch.code === 0 ? branch.stdout.trim().replace(/^refs\/heads\//, "") : "(detached)",
+        ahead,
+        behind,
+        upstream: counts.code === 0,
+        repo: placeKey(on, repo),
+        linked: repo !== `${dir}/.git`,
+      };
+      if (!on) this.watch(repo, cx);
+    } catch (e) {
+      // A folder that's gone isn't coming back by asking; a machine away might.
+      if (/no such|not found|does not exist/i.test(String(e?.message ?? e))) this.info[key] = null;
+      else this.unsure.add(key);
+    }
+  }
+
+  watch(repo, cx) {
+    const mine = placeKey(null, repo);
+    if (this.watching.has(mine)) return;
+    let current = watchFolder(repo);
+    this.watching.set(mine, current);
+    cx.spawn(async (cx) => {
+      try {
+        for (;;) {
+          const paths = await current;
+          if (this.watching.get(mine) !== current) return;
+          const keys = Object.keys(this.info).filter((k) => this.info[k]?.repo === mine);
+          if (!keys.length) break;
+          if (paths.some((p) => !CHURN.test(p.slice(repo.length)))) this.refresh(keys, cx);
+          current = watchFolder(repo);
+          this.watching.set(mine, current);
+        }
+      } catch {}
+      if (this.watching.get(mine) === current) this.watching.delete(mine);
+    });
+  }
+}
+
+// A status at a row's or line's end: a spinner while working, a dot and how long it's waited
+// when it needs you or finished; idle shows only where `idle` asks (the detail's agent list).
+function mark(t, a, idle = false) {
+  const none = div().flex_none();
+  if (!a) return none;
+  if (a.status === "working") return svg("mods/workspace-chrome/spinner.svg").size(12).mx(1).flex_none().text_color(t.working).spin(900);
+  if (a.status === "blocked" || a.status === "done") {
+    const age = a.changedAt ? duration(Date.now() - a.changedAt) : null;
+    return h_flex().flex_none().gap(5).items_center().text_size(11).text_color(t[a.status])
+      .when(Boolean(age), (el) => el.child(age))
+      .child(div().size(7).rounded(4).bg(t[a.status]));
+  }
+  return idle ? div().size(7).mx(3).flex_none().rounded(4).border(1.5).border_color(t.idle ?? t.dim) : none;
+}
+
+const button = (t, id, label, action, opts = {}) => h_flex().id(id).h(26).px(10).flex_none().items_center().rounded(6)
+  .border_1().border_color(opts.danger ? t.blocked : t.input).bg(t.raised).text_size(12)
+  .text_color(opts.danger ? t.blocked : t.foreground).cursor_pointer().hover((s) => s.bg(t.hover))
+  .on_click((_e, cx) => { cx.stop_propagation(); action(cx); }).child(label);
+
+export default class Workstreams extends View {
+  init(_props, cx) {
+    const p = props() ?? {};
+    if (p.newStream) return this.initPrompt(cx);
+    this.detail = p.role === "detail";
+    this.streams = [];
+    this.git = new Git();
+    this.busy = {}; // pane -> an agent working or a program in front of its shell
+    this.scroll = ScrollHandle.new();
+    try { this.last = JSON.parse(localStorage.getItem("last") ?? "{}") ?? {}; } catch { this.last = {}; }
+    if (!checking()) exec("mkdir", ["-p", STREAMS()]).catch(() => {});
+    this.loadStreams(cx);
+    this.watchStreams(cx);
+    cx.timer.every(1000, (cx) => this.tick(cx));
+    // The streams folder's watch can be reclaimed or missing: look again now and then.
+    cx.timer.every(30000, (cx) => {
+      if (window()?.visible === false) return;
+      if (!this.streamWatch) this.watchStreams(cx);
+      this.loadStreams(cx);
+    });
+  }
+
+  loadStreams(cx) {
+    cx.spawn(async (cx) => {
+      const dir = STREAMS();
+      let files = [];
+      try {
+        const r = await exec("find", [dir, "-mindepth", "2", "-maxdepth", "2", "-name", "stream.json"]);
+        if (r.code === 0) files = r.stdout.split("\n").filter(Boolean);
+      } catch {}
+      const out = [];
+      for (const f of files) {
+        try {
+          const st = JSON.parse((await readTextFile(f)) ?? "null");
+          if (st?.key) out.push({ ...st, worktrees: (st.worktrees ?? []).map((w) => ({ ...w, path: trim(w.path) })), home: f.slice(0, -"/stream.json".length) });
+        } catch {}
+      }
+      out.sort((x, y) => String(x.created).localeCompare(String(y.created)) || x.key.localeCompare(y.key));
+      this.streams = out;
+      cx.notify();
+    });
+  }
+
+  watchStreams(cx) {
+    const dir = STREAMS();
+    this.streamWatch = watchFolder(dir);
+    cx.spawn(async (cx) => {
+      let current = this.streamWatch;
+      try {
+        for (;;) {
+          const paths = await current;
+          if (this.streamWatch !== current) return;
+          // A workstream's own stream.json, or a home made or archived; notes and AGENTS.md edits don't move the list.
+          if (paths.some((p) => p === dir || p.endsWith("/stream.json") || !p.slice(dir.length + 1).includes("/"))) this.loadStreams(cx);
+          current = watchFolder(dir);
+          this.streamWatch = current;
+        }
+      } catch {}
+      if (this.streamWatch === current) this.streamWatch = null;
+    });
+  }
+
+  // Git upkeep, and the list's order of spaces kept in step with the list.
+  tick(cx) {
+    const sp = spaces(), ps = panes();
+    const m = model(this.streams, this.git.info, sp, ps);
+    const spaceOfTab = {};
+    for (const s of sp) for (const t of s.tabs) spaceOfTab[t.id] = s.id;
+    const busy = {}, finished = new Set();
+    for (const p of ps) {
+      if (!p.terminal || !spaceOfTab[p.tab]) continue;
+      busy[p.pane] = p.status === "working" || !(p.program?.shell || p.program?.agent);
+      const key = m.keyOf.get(spaceOfTab[p.tab]);
+      if (this.busy[p.pane] && !busy[p.pane] && key) finished.add(key);
+    }
+    this.busy = busy;
+    this.git.tick(this.wanted(m), finished, cx);
+    if (!this.detail && this.order(m, sp)) cx.notify();
+  }
+
+  /** Places whose git this copy shows: the list's checkouts and homes, or the detail's row. */
+  wanted(m) {
+    if (!this.detail) return [...m.homes, ...m.checkouts].map((r) => r.key);
+    if (narrow()) return [];
+    const row = this.selectedRow(m);
+    if (!row) return [];
+    return row.kind === "ws" ? row.stream.worktrees.map((w) => placeKey(null, w.path)) : [row.key];
+  }
+
+  /** The row in `shared`, else the shown space's. */
+  selectedRow(m) {
+    const sel = shared(SELECTED);
+    let row = typeof sel === "string" && sel.startsWith("ws:") ? m.streams.find((r) => r.id === sel) : null;
+    if (!row && typeof sel === "string" && sel.startsWith("sp:")) row = m.rowOf.get(sel.slice(3)) ?? null;
+    const active = spaces().find((s) => s.active);
+    return row ?? (active ? m.rowOf.get(active.id) ?? null : null);
+  }
+
+  /**
+   * Moves spaces into the list's order, so space keys and next/previous follow it.
+   * @returns Whether a move is still waiting to show
+   */
+  order(m, sp) {
+    // Until git has answered for every loose space, one may still move between Home and Checkouts.
+    if ([...m.homes, ...m.checkouts].some((r) => r.g === undefined)) return false;
+    const target = [
+      ...m.homes.map((r) => r.space.id),
+      ...m.streams.flatMap((r) => [...r.spaces].sort((x, y) => Number(m.repoOf.get(y.id) === "home") - Number(m.repoOf.get(x.id) === "home")).map((s) => s.id)),
+      ...m.checkouts.map((r) => r.space.id),
+    ];
+    const order = sp.filter((s) => !s.machine).map((s) => s.id);
+    const ids = [...target.filter((id) => order.includes(id)), ...order.filter((id) => !target.includes(id))];
+    if (order.every((id, i) => id === ids[i])) {
+      this.ordering = null;
+      return false;
+    }
+    const key = JSON.stringify([order, ids]);
+    if (this.ordering?.key === key && Date.now() - this.ordering.at < 1000) return true;
+    // Simulate the batch so later indexes include earlier moves.
+    this.ordering = { key, at: Date.now() };
+    for (let i = 0; i < ids.length; i++) {
+      const from = order.indexOf(ids[i]);
+      if (from === i) continue;
+      run("space.move", { id: ids[i], index: i + 1 });
+      order.splice(i, 0, order.splice(from, 1)[0]);
+    }
+    return true;
+  }
+
+  /** The space a workstream opens to: the last one shown, else its home's, else its first. */
+  spaceFor(row) {
+    if (!row.spaces.length) return null;
+    return row.spaces.find((s) => s.id === this.last[row.stream.key])
+      ?? row.spaces.find((s) => trim(s.folder) === row.stream.home)
+      ?? row.spaces[0];
+  }
+
+  select(row) {
+    setShared(SELECTED, row.id);
+    const s = row.kind === "ws" ? (row.spaces.find((x) => x.active) ?? this.spaceFor(row)) : row.space;
+    if (s && !s.active) run("space.select", { id: s.id });
+  }
+
+  renderList(t) {
+    const sp = spaces(), ps = panes();
+    const m = model(this.streams, this.git.info, sp, ps);
+    this.keepColors(sp);
+    // The selection follows the shown space, so keys and other lists move the detail too.
+    const active = sp.find((s) => s.active);
+    const activeRow = active && m.rowOf.get(active.id);
+    if (activeRow?.kind === "ws" && this.last[activeRow.stream.key] !== active.id) {
+      this.last[activeRow.stream.key] = active.id;
+      localStorage.setItem("last", JSON.stringify(this.last));
+    }
+    if (active && active.id !== this.lastActive) {
+      this.lastActive = active.id;
+      if (activeRow && shared(SELECTED) !== activeRow.id) setShared(SELECTED, activeRow.id);
+    }
+    const selected = shared(SELECTED) ?? activeRow?.id;
+    const collapsed = narrow();
+    if (collapsed) {
+      const all = [...m.homes, ...m.streams, ...m.checkouts];
+      return v_flex().size_full().min_h(0).bg(t.chrome).pt(6)
+        .child(v_flex().id("ws-rail").flex_1().min_h(0).gap(2).overflow_y_scrollbar().children(all.map((r, i) => this.cell(r, i, t, selected))));
+    }
+    const sec = (id, label, extra = null) => h_flex().id(id).h(30).flex_none().pl(8).pr(2).pt(6).items_center().justify_between()
+      .text_size(11.5).text_color(t.dim).child(label).when(Boolean(extra), (el) => el.child(extra));
+    const plus = div().id("ws-new").size(24).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim)
+      .tooltip("New workstream").hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .on_click(() => openOverlay({ mod: "workstreams", kind: "dialog", width: 440, height: 330, props: { newStream: true } }))
+      .child(svg("mods/workspace-chrome/plus.svg").size(14));
+    const rows = [
+      ...(m.homes.length ? [sec("sec-home", "Home"), ...m.homes.flatMap((r) => this.plainRow(r, t, selected))] : []),
+      sec("sec-ws", "Workstreams", plus),
+      ...(m.streams.length ? m.streams.map((r) => this.wsRow(r, t, selected)) : [div().px(8).pb(6).text_size(12).text_color(t.dim).child("None yet. Start one with + or the workstreams skill.")]),
+      sec("sec-co", "Checkouts"),
+      ...m.checkouts.flatMap((r) => this.plainRow(r, t, selected)),
+      h_flex().id("ws-open-repo").h(28).flex_none().px(8).items_center().rounded(7).text_size(12).text_color(t.dim)
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => cx.spawn(async () => {
+          const folder = await pickFolder({ prompt: "Open" });
+          if (folder) run("space.new", { folder });
+        }))
+        .child("+ Open repo…"),
+    ];
+    return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13)
+      .child(v_flex().id("ws-list").flex_1().min_h(0).px(8).pb(14).overflow_y_scrollbar().mode("always").track_scroll(this.scroll).children(rows));
+  }
+
+  // Avatars elsewhere (the space picker) still read a color per space.
+  keepColors(sp) {
+    const palette = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
+    const ids = new Set(sp.map((s) => s.id));
+    const now = shared("space.colors") ?? {};
+    const kept = Object.fromEntries(Object.entries(now).filter(([id]) => ids.has(id)));
+    let changed = Object.keys(kept).length !== Object.keys(now).length;
+    for (const s of sp) {
+      if (kept[s.id] || s.name === "~") continue;
+      const uses = (c) => Object.values(kept).filter((v) => v === c).length;
+      kept[s.id] = palette.reduce((best, c) => (uses(c) < uses(best) ? c : best));
+      changed = true;
+    }
+    if (changed) setShared("space.colors", kept);
+  }
+
+  rowShell(id, on, t, row) {
+    return h_flex().id(id).h(28).flex_none().px(8).gap(8).items_center().rounded(7).cursor_pointer()
+      .when(on, (el) => el.bg(t.selected))
+      .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
+      .on_click(() => this.select(row))
+      .on_mouse_down("right", () => {
+        const s = row.kind === "ws" ? this.spaceFor(row) : row.space;
+        if (s) openOverlay({ mod: "menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: s.id } } });
+      });
+  }
+
+  // Lines under a row for its agents that are working or waiting; idle ones are in the detail.
+  agentLines(row, t) {
+    return row.agents.filter((a) => a.status !== "idle").map((a) => {
+      const who = row.kind === "ws" && this.wsRepo(row, a) === "home" ? "lead" : (a.program?.name ?? "").split(" ")[0];
+      return h_flex().id(`ag-${a.address}`).h(22).flex_none().pl(18).pr(8).gap(6).items_center().rounded(6).text_size(12).cursor_pointer()
+        .when(a.focused, (el) => el.bg(t.selected))
+        .hover((s) => s.bg(t.hover))
+        .on_click(() => run("pane.focus", { pane: a.pane }))
+        .when(Boolean(who), (el) => el.child(div().flex_none().text_color(t.dim).child(who)))
+        .child(div().flex_1().min_w(0).truncate().text_color(a.status === "working" ? t.muted : t.foreground).child(a.label))
+        .child(mark(t, a));
+    });
+  }
+
+  wsRepo(row, a) {
+    const s = row.spaces.find((x) => x.id === a.space);
+    if (!s) return null;
+    const f = trim(s.folder);
+    return row.stream.worktrees.find((w) => inside(f, w.path))?.repo ?? "home";
+  }
+
+  wsRow(row, t, selected) {
+    const st = row.stream;
+    const open = row.spaces.length > 0;
+    return v_flex().flex_none().py(3).border_b(1).border_color(t.border)
+      .child(this.rowShell(`row-${row.id}`, selected === row.id, t, row)
+        .tooltip(`${st.issue ? `#${st.issue.number} ` : ""}${st.title}`)
+        .when(Boolean(st.issue), (el) => el.child(div().flex_none().text_size(11.5).text_color(t.dim).child(String(st.issue.number))))
+        .child(div().flex_1().min_w(0).truncate().text_color(open ? t.foreground : t.muted).child(st.title || st.key))
+        .child(mark(t, topAgent(row))))
+      .children(this.agentLines(row, t));
+  }
+
+  plainRow(row, t, selected) {
+    const s = row.space;
+    const g = row.g;
+    // A checkout reads "repo  branch"; a space someone named keeps its name. The branch goes
+    // when the name already says it.
+    const name = s.named || !g ? s.name : g.name;
+    const branch = g && g.branch.toLowerCase() !== name.toLowerCase() ? g.branch : "";
+    return [
+      this.rowShell(`row-${row.id}`, selected === row.id, t, row)
+        .child(h_flex().flex_1().min_w(0).gap(7).items_center()
+          .child(div().flex_none().max_w(160).truncate().text_color(t.foreground).child(name))
+          .when(Boolean(branch), (el) => el.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(branch))))
+        .child(mark(t, topAgent(row))),
+      ...this.agentLines(row, t),
+    ];
+  }
+
+  // A rail cell: a workstream's issue number, else the row's place in the list, and a dot when an agent needs you.
+  cell(row, i, t, selected) {
+    const top = topAgent(row);
+    const st = row.stream;
+    const text = st?.issue ? String(st.issue.number) : String(i + 1);
+    const loud = top?.status === "blocked" || top?.status === "done";
+    return h_flex().flex_none().justify_center().child(h_flex().id(`cell-${row.id}`).relative().w(RAIL_CELL + 8).h(24).rounded(6)
+      .justify_center().items_center().text_size(10.5).cursor_pointer()
+      .when(selected === row.id, (el) => el.bg(t.selected))
+      .hover((s) => s.bg(t.hover))
+      .tooltip(st ? `${st.issue ? `#${st.issue.number} ` : ""}${st.title}` : row.space.name)
+      .on_click(() => this.select(row))
+      .child(div().text_color(selected === row.id ? t.foreground : t.muted).child(text))
+      .when(loud, (el) => el.child(div().absolute().top(3).right(2).size(5).rounded(3).bg(t[top.status]))));
+  }
+
+  renderDetail(t) {
+    const shell = (el) => v_flex().size_full().min_h(0).bg(t.chrome).border_t(1).border_color(t.border).text_size(12.5).child(el);
+    if (narrow()) {
+      return shell(v_flex().flex_1().justify_end().items_center().pb(8)
+        .child(div().id("collapse").text_size(13).text_color(t.dim).hover((s) => s.text_color(t.foreground)).on_click(toggleSidebar).child("»")));
+    }
+    const sp = spaces(), ps = panes();
+    const m = model(this.streams, this.git.info, sp, ps);
+    const row = this.selectedRow(m);
+    if (row?.id !== this.shownRow) {
+      this.shownRow = row?.id;
+      this.confirming = null;
+    }
+    if (!row) return shell(div().p(14).text_color(t.dim).child("Pick a workstream or a space."));
+    const body = row.kind === "ws" ? this.wsDetail(row, t) : this.spaceDetail(row, t);
+    return shell(v_flex().id("ws-detail").flex_1().min_h(0).px(14).pt(10).pb(14).gap(8).overflow_y_scrollbar().children(body));
+  }
+
+  kindLine(t, label, right = null) {
+    return h_flex().h(18).flex_none().items_center().justify_between().text_size(11).text_color(t.dim)
+      .child(label).when(Boolean(right), (el) => el.child(right));
+  }
+
+  section(t, label) {
+    return div().pt(6).flex_none().text_size(11).text_color(t.dim).child(label);
+  }
+
+  link(t, id, label, action) {
+    return div().id(id).flex_none().text_size(12).text_color(t.accent).cursor_pointer().hover((s) => s.opacity(0.8))
+      .on_click((_e, cx) => { cx.stop_propagation(); action(cx); }).child(label);
+  }
+
+  aheadBehind(t, g) {
+    return h_flex().flex_none().gap(5).text_size(11.5)
+      .when(g?.ahead > 0, (el) => el.child(div().text_color(t.ansi2).child(`↑${g.ahead}`)))
+      .when(g?.behind > 0, (el) => el.child(div().text_color(t.ansi1).child(`↓${g.behind}`)));
+  }
+
+  agentList(row, t) {
+    if (!row.agents.length) return [div().flex_none().text_size(12).text_color(t.dim).child("No agents")];
+    return row.agents.map((a) => {
+      const where = row.kind === "ws" ? this.wsRepo(row, a) : null;
+      return h_flex().id(`dag-${a.address}`).h(26).flex_none().mx(-6).px(6).gap(7).items_center().rounded(6).cursor_pointer()
+        .when(a.focused, (el) => el.bg(t.selected))
+        .hover((s) => s.bg(t.hover))
+        .on_click(() => run("pane.focus", { pane: a.pane }))
+        .child(div().flex_none().text_color(t.dim).child(where === "home" ? "lead" : (a.program?.name ?? "").split(" ")[0]))
+        .child(div().flex_1().min_w(0).truncate().text_color(a.status === "idle" ? t.muted : t.foreground).child(a.label))
+        .when(Boolean(where) && where !== "home", (el) => el.child(div().flex_none().max_w(110).truncate().text_size(11).text_color(t.dim).child(where)))
+        .child(mark(t, a, true));
+    });
+  }
+
+  // Runs herdr-stream; a failure shows as a notification with its message.
+  async stream(args) {
+    try {
+      const r = await exec(SCRIPT(), args, { timeout: 120000 });
+      if (r.code === 0) return r.stdout.trim();
+      notify({ title: `herdr-stream ${args[0]} failed`, body: r.stderr.trim() || `exit ${r.code}`, level: "error" });
+    } catch (e) {
+      notify({ title: `herdr-stream ${args[0]} failed`, body: String(e?.message ?? e), level: "error" });
+    }
+    return null;
+  }
+
+  // Shows the workstream's space for a worktree (or its home), making one when there's none.
+  openSpace(row, which, cx) {
+    const s = which === "home"
+      ? row.spaces.find((x) => trim(x.folder) === row.stream.home)
+      : row.spaces.find((x) => inside(trim(x.folder), which.path));
+    if (s) return run("space.select", { id: s.id });
+    cx.spawn(async () => {
+      const id = await this.stream(["space", row.stream.key, ...(which === "home" ? ["--home"] : ["--repo", which.repo])]);
+      if (id) run("space.select", { id: id.split("\n").pop() });
+    });
+  }
+
+  wsDetail(row, t) {
+    const st = row.stream;
+    const key = st.key;
+    const out = [
+      this.kindLine(t, "workstream", div().text_size(11).text_color(t.dim).child(key)),
+      h_flex().flex_none().gap(6).items_start()
+        .when(Boolean(st.issue), (el) => el.child(div().flex_none().text_color(t.dim).font_semibold().child(`#${st.issue.number}`)))
+        .child(div().flex_1().min_w(0).font_semibold().text_color(t.foreground).child(st.title || key)),
+      h_flex().flex_none().gap(12).items_center().flex_wrap()
+        .when(Boolean(st.issue), (el) => el.child(this.link(t, "ws-issue", "Open issue", () => openItem({
+          kind: "issue", repo: st.issue.repo, number: st.issue.number, space: this.spaceFor(row)?.id,
+        }))))
+        .child(this.link(t, "ws-home", "Home space", (cx) => this.openSpace(row, "home", cx)))
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(tilde(st.home))),
+    ];
+    if (this.confirming === key) {
+      out.push(v_flex().flex_none().gap(8).p(10).rounded(8).bg(t.raised)
+        .child(div().text_size(12).text_color(t.foreground).child("Archive this workstream? Its home moves to .archive; worktrees, branches and spaces stay."))
+        .child(h_flex().gap(6)
+          .child(button(t, "ws-archive-yes", "Archive", (cx) => {
+            this.confirming = null;
+            cx.spawn(async () => { if (await this.stream(["archive", key]) !== null) setShared(SELECTED, null); });
+          }, { danger: true }))
+          .child(button(t, "ws-archive-no", "Cancel", (cx) => { this.confirming = null; cx.notify(); }))));
+    } else {
+      out.push(h_flex().flex_none().gap(6).flex_wrap()
+        .child(button(t, "ws-sync", "Sync", (cx) => cx.spawn(async () => {
+          if (await this.stream(["sync", key]) !== null) notify({ title: `Synced ${key}`, body: "AGENTS.md and Claude settings list its worktrees.", level: "success", timeout: 3000 });
+        })))
+        .child(button(t, "ws-archive", "Archive…", (cx) => { this.confirming = key; cx.notify(); })));
+    }
+    out.push(this.section(t, "Repos"));
+    if (!st.worktrees.length) {
+      out.push(div().flex_none().text_size(12).text_color(t.dim).child(`None yet. Ask the workstreams skill, or run herdr-stream add ${key} --repo <repo> --branch <branch>.`));
+    }
+    for (const w of st.worktrees) {
+      const g = this.git.info[placeKey(null, w.path)];
+      const hasSpace = row.spaces.some((x) => inside(trim(x.folder), w.path));
+      out.push(v_flex().id(`repo-${w.path}`).flex_none().mx(-6).px(6).py(4).rounded(6).cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .tooltip(hasSpace ? tilde(w.path) : `${tilde(w.path)}\nNo space yet: click to make one`)
+        .on_click((_e, cx) => this.openSpace(row, w, cx))
+        .child(h_flex().gap(6).items_center()
+          .child(div().flex_1().min_w(0).truncate().text_color(hasSpace ? t.foreground : t.muted).child(w.repo))
+          .child(this.aheadBehind(t, g)))
+        .child(div().truncate().text_size(11.5).text_color(g === null ? t.blocked : t.dim)
+          .child(g === null ? "missing" : g ? (g.upstream ? g.branch : `${g.branch} · not pushed`) : "…")));
+    }
+    out.push(this.section(t, "Agents"), ...this.agentList(row, t));
+    return out;
+  }
+
+  spaceDetail(row, t) {
+    const s = row.space;
+    const g = row.g;
+    const isHome = row.kind === "home";
+    const homes = homeFolders();
+    const f = trim(s.folder);
+    return [
+      this.kindLine(t, isHome ? "home" : g?.linked ? "worktree" : "checkout"),
+      h_flex().flex_none().gap(7).items_center()
+        .child(div().flex_none().max_w(170).truncate().font_semibold().text_color(t.foreground).child(s.named || !g ? s.name : g.name))
+        .when(Boolean(g), (el) => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(g.branch)))
+        .child(this.aheadBehind(t, g)),
+      div().flex_none().text_size(11).font_family(settings().font_family ?? "JetBrains Mono").text_color(t.dim).child(tilde(place(s, panes()))),
+      h_flex().flex_none().gap(6).flex_wrap()
+        .child(button(t, "sp-tab", "New tab", () => run("tab.new", { space: s.id, focus: true })))
+        .child(button(t, "sp-home", isHome ? "Move to Checkouts" : "Move to Home", () => {
+          setShared(HOMES, isHome ? homes.filter((h) => trim(h) !== f) : [...homes, f]);
+        }))
+        .child(button(t, "sp-close", "Close space", () => run("space.close", { id: s.id }))),
+      this.section(t, "Agents"),
+      ...this.agentList(row, t),
+    ];
+  }
+
+  initPrompt(cx) {
+    this.fields = {
+      key: InputState.new({ value: "", placeholder: "7376-stale-quotes" }),
+      issue: InputState.new({ value: "", placeholder: "7376 (optional)" }),
+      title: InputState.new({ value: "", placeholder: "From the issue when left empty" }),
+    };
+    for (const f of Object.values(this.fields)) f.on("submit", (_e, cx) => this.submit(cx));
+    this.fields.issue.on("change", (_e, cx) => { this.error = null; cx.notify(); });
+    this.fields.key.on("change", (_e, cx) => { this.error = null; cx.notify(); });
+    this.fields.key.focus();
+    cx.timer.after(600, () => this.fields.key.focus());
+    this.handle = cx.focus_handle();
+  }
+
+  submit(cx) {
+    if (this.creating) return;
+    const key = this.fields.key.value().trim();
+    const issue = this.fields.issue.value().trim().replace(/^#/, "");
+    const title = this.fields.title.value().trim();
+    if (!/^[a-z0-9][a-z0-9._-]*$/.test(key)) {
+      this.error = "Key: lowercase letters, digits, '.', '_' and '-', such as 7376-stale-quotes.";
+      return cx.notify();
+    }
+    if (issue && !/^\d+$/.test(issue)) {
+      this.error = "Issue: a popularlab/product issue number.";
+      return cx.notify();
+    }
+    this.creating = true;
+    this.error = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const args = ["new", key, ...(issue ? ["--issue", issue] : []), ...(title ? ["--title", title] : [])];
+      try {
+        const r = await exec(SCRIPT(), args, { timeout: 60000 });
+        if (r.code === 0) {
+          setShared(SELECTED, `ws:${key}`);
+          closeOverlay(props().overlay);
+          return;
+        }
+        this.error = r.stderr.trim().replace(/^herdr-stream: /, "") || `herdr-stream exited ${r.code}`;
+      } catch (e) {
+        this.error = String(e?.message ?? e);
+      }
+      this.creating = false;
+      cx.notify();
+    });
+  }
+
+  renderPrompt(t) {
+    const p = props();
+    const field = (label, state) => v_flex().gap(6)
+      .child(div().text_size(11.5).text_color(t.dim).child(label))
+      .child(Input.new(state).h(34).px(10).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12.8).text_color(t.foreground));
+    const action = (id, text, primary, fn) => h_flex().id(id).h(32).px(14).items_center().rounded(8)
+      .border_1().border_color(primary ? t.solid : t.input).bg(primary ? t.solid : t.raised)
+      .text_color(primary ? t.solid_foreground : t.foreground).text_size(12.5).font_medium().cursor_pointer()
+      .hover((s) => s.opacity(0.88)).on_click((_e, cx) => fn(cx)).child(text);
+    return v_flex().id("ws-prompt").track_focus(this.handle)
+      .on_key_down((e, cx) => { if (e.key === "escape") { closeOverlay(p.overlay); cx.stop_propagation(); } })
+      .size_full().min_h(0).p(18).gap(12).bg(t.popover).text_color(t.foreground)
+      .child(h_flex().items_center()
+        .child(div().flex_1().text_size(15).font_semibold().child("New workstream"))
+        .child(div().text_size(11).text_color(t.dim).child("Esc")))
+      .child(field("Key", this.fields.key))
+      .child(h_flex().gap(10)
+        .child(div().w(120).flex_none().child(field("Issue", this.fields.issue)))
+        .child(div().flex_1().min_w(0).child(field("Title", this.fields.title))))
+      .child(div().text_size(11.5).text_color(this.error ? t.blocked : t.dim)
+        .child(this.error ?? "Makes the home folder only. Add repos with the workstreams skill, which names branches the repo's way."))
+      .child(h_flex().gap(8).justify_end()
+        .child(action("wsp-cancel", "Cancel", false, () => closeOverlay(p.overlay)))
+        .child(action("wsp-make", this.creating ? "Making…" : "Make", true, (cx) => this.submit(cx))));
+  }
+
+  render() {
+    const t = theme();
+    if (props()?.newStream) return this.renderPrompt(t);
+    return this.detail ? this.renderDetail(t) : this.renderList(t);
+  }
+}
