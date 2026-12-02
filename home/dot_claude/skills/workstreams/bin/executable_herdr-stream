@@ -25,6 +25,9 @@ Usage: herdr-stream <command> [args]
   detach <key> --path P            Remove a checkout from the workstream (files untouched).
   space <key> (--repo R | --home)  Print the Herdr space id for that folder, making the
                                    space if there is none.
+  set <key> [--title T] [--issue N | --no-issue] [--issue-repo O/R]
+                                   Change the title or issue (the key and folder stay).
+                                   An empty --title takes the issue's.
   sync <key>                       Rewrite the AGENTS.md worktree list and Claude settings.
   show <key> [--json]              The workstream and each worktree's current branch.
   list [--json]                    All workstreams.
@@ -161,20 +164,27 @@ worktree_block() {
   printf '%s\n' "$END_MARK"
 }
 
+agents_heading() {
+  jq -r 'if .issue then "#\(.issue.number) \(.title)" else .title end' "$1"
+}
+
+# The AGENTS.md bullet naming the workstream's issue; empty without one.
+agents_issue_line() {
+  local n irepo line
+  n=$(jq -r '.issue.number // empty' "$1")
+  [ -n "$n" ] || return 0
+  irepo=$(jq -r '.issue.repo' "$1")
+  line="- This workstream tracks https://github.com/$irepo/issues/$n."
+  [ "$irepo" = "$ISSUE_REPO" ] && line="$line Read \`$PROJECTS/product/AGENTS.md\` for repository ownership and issue conventions."
+  printf '%s\n' "$line"
+}
+
 write_agents() {
-  local key=$1 home meta title n irepo heading issue_line
+  local key=$1 home meta heading issue_line
   home=$(home_of "$key")
   meta=$(meta_of "$key")
-  title=$(jq -r '.title' "$meta")
-  n=$(jq -r '.issue.number // empty' "$meta")
-  irepo=$(jq -r '.issue.repo // empty' "$meta")
-  heading=$title
-  issue_line=""
-  if [ -n "$n" ]; then
-    heading="#$n $title"
-    issue_line="- This workstream tracks https://github.com/$irepo/issues/$n."
-    [ "$irepo" = "$ISSUE_REPO" ] && issue_line="$issue_line Read \`$PROJECTS/product/AGENTS.md\` for repository ownership and issue conventions."
-  fi
+  heading=$(agents_heading "$meta")
+  issue_line=$(agents_issue_line "$meta")
   {
     cat <<EOF
 # $heading
@@ -394,6 +404,78 @@ cmd_list() {
   jq -r '"\(.key)\t\(if .issue then "#\(.issue.number) " else "" end)\(.title)\t\(.worktrees | length) worktree(s)"' "${found[@]}"
 }
 
+cmd_set() {
+  local key=${1:-}; shift || true
+  check_key "$key"; need "$key"
+  local title="" settitle=0 issue="" irepo="" noissue=0 meta old_n new_n
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --title) title=${2?--title needs a value}; settitle=1; shift 2 ;;
+      --issue) issue=${2:?--issue needs a number}; shift 2 ;;
+      --issue-repo) irepo=${2:?--issue-repo needs owner/name}; shift 2 ;;
+      --no-issue) noissue=1; shift ;;
+      *) die "set: unknown argument $1" ;;
+    esac
+  done
+  [ -z "$issue" ] || [[ $issue =~ ^[0-9]+$ ]] || die "--issue must be a number"
+  [ -z "$issue" ] || [ $noissue -eq 0 ] || die "--issue and --no-issue don't go together"
+  meta=$(meta_of "$key")
+  [ -n "$irepo" ] || irepo=$(jq -r '.issue.repo // empty' "$meta")
+  [ -n "$irepo" ] || irepo=$ISSUE_REPO
+  old_n=$(jq -r '.issue.number // empty' "$meta")
+  if [ $settitle -eq 1 ] && [ -z "$title" ]; then
+    local n=${issue:-$old_n}
+    [ -n "$n" ] && [ $noissue -eq 0 ] || die "--title is empty and there's no issue to take one from"
+    title=$(gh issue view "$n" -R "$irepo" --json title -q .title 2>/dev/null || true)
+    [ -n "$title" ] || die "couldn't read issue $irepo#$n's title"
+  fi
+  jq_write "$meta" --arg t "$title" --argjson st "$settitle" --arg n "$issue" --arg r "$irepo" --argjson no "$noissue" '
+    (if $st == 1 then .title = $t else . end)
+    | (if $no == 1 then .issue = null elif $n != "" then .issue = {repo: $r, number: ($n | tonumber)} else . end)' "$meta"
+  new_n=$(jq -r '.issue.number // empty' "$meta")
+  retitle_agents "$key"
+  [ "$old_n" = "$new_n" ] || rename_spaces "$key" "$old_n" "$new_n"
+  say "Updated $key: $(agents_heading "$meta")"
+}
+
+# Rewrites AGENTS.md's heading and issue bullet from stream.json; the rest of the file is the user's.
+retitle_agents() {
+  local meta agents tmp
+  meta=$(meta_of "$1"); agents="$(home_of "$1")/AGENTS.md"
+  [ -f "$agents" ] || { write_agents "$1"; return; }
+  tmp=$(mktemp)
+  HEADING="# $(agents_heading "$meta")" ISSUE=$(agents_issue_line "$meta") awk '
+    { lines[NR] = $0 }
+    END {
+      issue = ENVIRON["ISSUE"]; found = 0; at = 0
+      for (i = 1; i <= NR; i++) if (index(lines[i], "- This workstream tracks https://github.com/") == 1) found = i
+      # A new bullet goes at the end of the Start list, just above the blank line before Worktrees.
+      if (!found && issue != "") for (i = 2; i <= NR; i++) if (lines[i] == "## Worktrees" && lines[i - 1] == "") { at = i - 1; break }
+      for (i = 1; i <= NR; i++) {
+        if (i == 1 && lines[i] ~ /^# /) { print ENVIRON["HEADING"]; continue }
+        if (i == found) { if (issue != "") print issue; continue }
+        if (i == at) print issue
+        print lines[i]
+      }
+    }' "$agents" >"$tmp"
+  cat "$tmp" >"$agents"
+  rm -f "$tmp"
+}
+
+# Renames the workstream's spaces that still carry the name the script gave them under the old issue.
+rename_spaces() {
+  local key=$1 old_n=$2 new_n=$3 meta ls folder label from to id
+  command -v herdr-app >/dev/null 2>&1 || return 0
+  ls=$(herdr-app ls 2>/dev/null) || return 0
+  meta=$(meta_of "$key")
+  while IFS=$'\t' read -r folder label; do
+    from=$(if [ -n "$old_n" ]; then printf '%s #%s' "$label" "$old_n"; else printf '%s %s' "$label" "$key"; fi)
+    to=$(if [ -n "$new_n" ]; then printf '%s #%s' "$label" "$new_n"; else printf '%s %s' "$label" "$key"; fi)
+    id=$(printf '%s' "$ls" | jq -r --arg f "$folder" --arg n "$from" '[.spaces[]? | select(.folder == $f and .name == $n) | .id][0] // empty')
+    [ -z "$id" ] || herdr-app do space.rename --id "$id" --name "$to" >/dev/null 2>&1 || say "Couldn't rename the space for $folder"
+  done < <(jq -r --arg h "$(home_of "$key")" '([$h, "home"], (.worktrees[] | [.path, .repo])) | @tsv' "$meta")
+}
+
 cmd_archive() {
   local key=${1:-}
   check_key "$key"; need "$key"
@@ -417,6 +499,7 @@ case $cmd in
   list) cmd_list "$@" ;;
   home) check_key "${1:-}"; need "$1"; home_of "$1"; printf '\n' ;;
   archive) cmd_archive "$@" ;;
+  set) cmd_set "$@" ;;
   -h | --help | help | "") usage ;;
   *) die "unknown command '$cmd' (see: herdr-stream --help)" ;;
 esac

@@ -2,8 +2,9 @@
 name: workstreams
 description: >-
   Create and manage Herdr workstreams: a home folder under ~/.herdr/streams that groups one unit of work's worktrees
-  across repositories, with an AGENTS.md and notes. Use when asked to start or create a workstream, add a repository or
-  worktree to one, attach an existing checkout, find a workstream's home or space, or list or archive workstreams.
+  across repositories, with an AGENTS.md and notes. Use when asked to start or create a workstream, spin work off into
+  one ("spin this off", "cut a worktree for the fix"), add a repository or worktree to one, attach an existing checkout,
+  find a workstream's home or space, or list or archive workstreams.
 ---
 
 # Workstreams
@@ -22,7 +23,7 @@ Run everything through the script; don't edit `stream.json` by hand:
 ## Rules
 
 - Keys are lowercase: the issue number plus a short slug (`7258-growthbook`), or a name for work without an issue
-  (`hugo-cli`).
+  (`hugo-cli`). A key never changes; `set` gives a workstream its issue or a new title later.
 - Name branches by the repository's conventions (the `hugo:create-branch` skill), then pass them with `--branch`. The
   script never invents a branch name. Repositories in one workstream usually share a branch name.
 - `--base` defaults to the remote's HEAD branch (`dev` in the app repositories). Use `stage` for something that must
@@ -39,3 +40,20 @@ Run everything through the script; don't edit `stream.json` by hand:
 - `AGENTS.md` belongs to the user except the block between the `herdr-stream:worktrees` markers, which `sync` rewrites.
   In `.claude/settings.local.json` the script owns only `permissions.additionalDirectories` and the
   `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD` env entry, which lets Claude load each worktree's own instructions.
+
+## Spin off
+
+Spinning off hands work found in this session (usually an investigation in a shared checkout) to a fresh agent in its
+own workstream. This session, its space and its agent stay where they are.
+
+1. Settle the key, the repositories, the branch and the base. Ask only for what the conversation doesn't already answer.
+2. Make the workstream with its worktrees: `herdr-stream new <key> [--issue N] --repo <r> --branch '<b>' --base <base>`,
+   plus `add` for each further repository.
+3. Write `.context/handoff-<YYYY-MM-DD>.md` in the home for a reader who has none of this conversation: the goal, what's
+   confirmed (with the IDs, links, commands and output that matter), the suspected cause, what was ruled out, and the
+   next step. Rewrite `## Now` in `.context/notes.md` to match.
+4. Start the agent in the home space, which can reach every worktree: get the id with `herdr-stream space <key> --home`,
+   then `hc run --bg --outlive-parent --label herdr.space=<id> --cwd <home> --name <key, up to 32 characters> claude
+   "Read .context/handoff-<date>.md, then continue from its next step."` Close the space's first shell tab and name the
+   agent's tab, as the global Herdr rules say.
+5. Tell the user the workstream's key and the agent's name.

@@ -22,6 +22,8 @@ const TURN = "workstreams.turn";
 const CLEANUP = "workstreams.cleanup";
 /** Shared: `<path>|<branch>` of finished worktrees someone chose to keep. */
 const KEPT = "workstreams.kept";
+/** Shared: the key whose archive the detail is asking to confirm, so the row's menu can ask there too. */
+const ARCHIVING = "workstreams.archiving";
 // A gone upstream shows up only after a fetch, and nothing waits on it: this often is plenty for one
 // `git status` per worktree.
 const SCAN = 10 * 60000;
@@ -350,6 +352,9 @@ function mark(t, a, idle = false) {
   return idle ? div().size(7).mx(3).flex_none().rounded(4).border(1.5).border_color(t.idle ?? t.dim) : none;
 }
 
+/** Opens the dialog that changes a workstream's title and issue. */
+const renameStream = (key) => openOverlay({ mod: "workstreams", kind: "dialog", width: 440, height: 260, props: { editStream: key } });
+
 // Upkeep at the bottom of the detail: plain text, red on hover when it closes or archives something.
 const quiet = (t, id, label, action, opts = {}) => div().id(id).flex_none().text_size(12).text_color(t.dim).cursor_pointer()
   .hover((s) => s.text_color(opts.danger ? t.blocked : t.foreground))
@@ -363,7 +368,8 @@ const button = (t, id, label, action, opts = {}) => h_flex().id(id).h(26).px(10)
 export default class Workstreams extends View {
   init(_props, cx) {
     const p = props() ?? {};
-    if (p.newStream) return this.initPrompt(cx);
+    if (p.newStream || p.editStream) return this.initPrompt(cx);
+    if (p.wsMenu) return this.initMenu(cx);
     this.detail = p.role === "detail";
     this.streams = [];
     this.git = new Git();
@@ -768,7 +774,8 @@ export default class Workstreams extends View {
       .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
       .on_click(() => this.select(row))
       .on_mouse_down("right", () => {
-        const s = row.kind === "ws" ? this.spaceFor(row) : row.space;
+        if (row.kind === "ws") return this.openMenu(row);
+        const s = row.space;
         if (s) openOverlay({ mod: "menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: s.id } } });
       });
   }
@@ -960,6 +967,78 @@ export default class Workstreams extends View {
     return null;
   }
 
+  // A workstream row's right-click menu, styled like Herdr's own (the menu mod's) space menu.
+  openMenu(row) {
+    const st = row.stream;
+    const p = {
+      wsMenu: st.key,
+      issue: st.issue ?? null,
+      space: this.spaceFor(row)?.id ?? null,
+      home: row.spaces.find((x) => trim(x.folder) === st.home)?.id ?? null,
+    };
+    const n = this.menuItems(p).length;
+    openOverlay({ mod: "workstreams", kind: "popup", width: 200, height: 10 + n * 31 + 9, props: p });
+  }
+
+  /** `[label, icon, action, opts]`; `opts.rule` draws a line above the item. */
+  menuItems(p) {
+    const key = p.wsMenu;
+    return [
+      ["Rename…", "square-pen", () => renameStream(key)],
+      ...(p.issue ? [["Open issue", "file-text", () => openItem({ kind: "issue", repo: p.issue.repo, number: p.issue.number, space: p.space })]] : []),
+      ["Home space", "folder", () => {
+        if (p.home) return run("space.select", { id: p.home });
+        return this.stream(["space", key, "--home"]).then((id) => id && run("space.select", { id: id.split("\n").pop() }));
+      }],
+      ["Sync", "check", () => this.syncStream(key)],
+      ["Archive…", "archive", () => {
+        setShared(SELECTED, `ws:${key}`);
+        setShared(ARCHIVING, key);
+      }, { rule: true }],
+    ];
+  }
+
+  initMenu(cx) {
+    this.at = 0;
+    this.handle = cx.focus_handle();
+    this.handle.focus();
+  }
+
+  // An item that runs the script keeps the menu open until it's done: closing ends this copy and its work.
+  choose(i) {
+    const it = this.menuItems(props())[i];
+    if (!it || this.running) return;
+    const done = it[2]();
+    if (!done?.then) return closeOverlay(props().overlay);
+    this.running = true;
+    done.finally(() => closeOverlay(props().overlay));
+  }
+
+  renderMenu(t) {
+    const list = this.menuItems(props());
+    return v_flex().id("ws-menu").track_focus(this.handle).w_full().min_h(0).p(5).bg(t.popover).text_size(12.8)
+      .on_key_down((e, cx) => {
+        if (e.key === "down") this.at = (this.at + 1) % list.length;
+        else if (e.key === "up") this.at = (this.at + list.length - 1) % list.length;
+        else if (e.key === "enter") this.choose(this.at);
+        else if (e.key === "escape") closeOverlay(props().overlay);
+        else return;
+        cx.notify();
+      })
+      .children(list.map(([label, icon, _action, opts = {}], i) => v_flex()
+        .when(Boolean(opts.rule), (el) => el.child(div().mx(7).my(4).h(1).bg(t.border)))
+        .child(h_flex().id(`wsm-${i}`).h(31).px(8).gap(9).rounded(7).items_center().text_color(t.foreground)
+          .when(i === this.at, (el) => el.bg(t.selected))
+          .hover((s) => s.bg(t.hover))
+          .on_click(() => this.choose(i))
+          .child(svg(`mods/workspace-chrome/${icon}.svg`).size(14).flex_none().text_color(t.muted))
+          .child(div().flex_1().child(label)))));
+  }
+
+  async syncStream(key) {
+    if (await this.stream(["sync", key]) !== null) notify({ title: `Synced ${key}`, body: "AGENTS.md and Claude settings list its worktrees.", level: "success", timeout: 3000 });
+  }
+
   // Shows the workstream's space for a worktree (or its home), making one when there's none.
   openSpace(row, which, cx) {
     const s = which === "home"
@@ -1006,21 +1085,21 @@ export default class Workstreams extends View {
           .child(g === null ? "missing" : g ? (g.upstream ? g.branch : `${g.branch} · ${g.gone ? "gone from remote" : "not pushed"}`) : "…")));
     }
     out.push(this.section(t, "Agents"), ...this.agentList(row, t));
-    if (this.confirming === key) {
+    if (shared(ARCHIVING) === key) {
       out.push(v_flex().flex_none().mt(4).gap(8).p(10).rounded(8).bg(t.raised)
         .child(div().text_size(12).text_color(t.foreground).child("Archive this workstream? Its home moves to .archive; worktrees, branches and spaces stay."))
         .child(h_flex().gap(6)
           .child(button(t, "ws-archive-yes", "Archive", (cx) => {
-            this.confirming = null;
+            setShared(ARCHIVING, null);
             cx.spawn(async () => { if (await this.stream(["archive", key]) !== null) setShared(SELECTED, null); });
           }, { danger: true }))
-          .child(button(t, "ws-archive-no", "Cancel", (cx) => { this.confirming = null; cx.notify(); }))));
+          .child(button(t, "ws-archive-no", "Cancel", () => setShared(ARCHIVING, null)))));
     } else {
       out.push(this.footer(t, [
-        quiet(t, "ws-sync", "Sync", (cx) => cx.spawn(async () => {
-          if (await this.stream(["sync", key]) !== null) notify({ title: `Synced ${key}`, body: "AGENTS.md and Claude settings list its worktrees.", level: "success", timeout: 3000 });
-        })).tooltip("Rewrite AGENTS.md's worktree list and the Claude settings"),
-        quiet(t, "ws-archive", "Archive…", (cx) => { this.confirming = key; cx.notify(); }, { danger: true }),
+        quiet(t, "ws-rename", "Rename…", () => renameStream(key)),
+        quiet(t, "ws-sync", "Sync", (cx) => cx.spawn(async () => this.syncStream(key)))
+          .tooltip("Rewrite AGENTS.md's worktree list and the Claude settings"),
+        quiet(t, "ws-archive", "Archive…", () => setShared(ARCHIVING, key), { danger: true }),
       ]));
     }
     return out;
@@ -1043,22 +1122,56 @@ export default class Workstreams extends View {
       }))] : []),
       this.section(t, "Agents"),
       ...this.agentList(row, t),
-      this.footer(t, [quiet(t, "sp-close", "Close space", () => run("space.close", { id: s.id }), { danger: true })]),
+      this.footer(t, [
+        ...this.spinOff(row, t),
+        quiet(t, "sp-close", "Close space", () => run("space.close", { id: s.id }), { danger: true }),
+      ]),
     ];
   }
 
+  /**
+   * Asks the space's agent to spin its work off with the workstreams skill: the focused one, else the
+   * one waiting longest, else any not mid-turn. Nothing when every agent is working.
+   */
+  spinOff(row, t) {
+    const free = row.agents.filter((a) => a.status !== "working");
+    const a = free.find((x) => x.focused)
+      ?? free.filter(waiting).sort((x, y) => (x.turn ?? x.changedAt ?? 0) - (y.turn ?? y.changedAt ?? 0))[0]
+      ?? free[0];
+    if (!a) return [];
+    return [quiet(t, "sp-spin", "Spin off…", (cx) => cx.spawn(async () => {
+      const r = await exec("hc", ["send", a.address, "Spin this work off into a new workstream with the workstreams skill."]).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+      if (r.code !== 0) notify({ title: "Couldn't ask the agent to spin off", body: r.stderr.trim() || `hc send exited ${r.code}`, level: "error" });
+      else run("pane.focus", { pane: a.pane });
+    })).tooltip(`Ask ${a.label || "its agent"} to hand this work to a new workstream`)];
+  }
+
+  // The new-workstream dialog, or with `editStream` the one that changes a workstream's title and issue.
   initPrompt(cx) {
+    this.editing = props().editStream ?? null;
     this.fields = {
-      key: InputState.new({ value: "" }),
+      key: InputState.new({ value: this.editing ?? "" }),
       issue: InputState.new({ value: "" }),
       title: InputState.new({ value: "" }),
     };
     for (const f of Object.values(this.fields)) f.on("submit", (_e, cx) => this.submit(cx));
     this.fields.issue.on("change", (_e, cx) => { this.error = null; cx.notify(); });
     this.fields.key.on("change", (_e, cx) => { this.error = null; cx.notify(); });
-    this.fields.key.focus();
-    cx.timer.after(600, () => this.fields.key.focus());
+    const first = this.editing ? this.fields.issue : this.fields.key;
+    first.focus();
+    cx.timer.after(600, () => first.focus());
     this.handle = cx.focus_handle();
+    if (this.editing) {
+      cx.spawn(async (cx) => {
+        try {
+          const st = JSON.parse((await readTextFile(`${STREAMS()}/${this.editing}/stream.json`)) ?? "null");
+          this.hadIssue = Boolean(st?.issue);
+          if (st?.issue) this.fields.issue.set_value(String(st.issue.number));
+          if (st?.title) this.fields.title.set_value(st.title);
+        } catch {}
+        cx.notify();
+      });
+    }
   }
 
   submit(cx) {
@@ -1066,6 +1179,17 @@ export default class Workstreams extends View {
     const key = this.fields.key.value().trim();
     const issue = this.fields.issue.value().trim().replace(/^#/, "");
     const title = this.fields.title.value().trim();
+    if (this.editing) {
+      if (issue && !/^\d+$/.test(issue)) {
+        this.error = "Issue: a popularlab/product issue number.";
+        return cx.notify();
+      }
+      if (!title && !issue) {
+        this.error = "Title: give one, or an issue to take it from.";
+        return cx.notify();
+      }
+      return this.runPrompt(["set", this.editing, "--title", title, ...(issue ? ["--issue", issue] : this.hadIssue ? ["--no-issue"] : [])], this.editing, cx);
+    }
     if (!/^[a-z0-9][a-z0-9._-]*$/.test(key)) {
       this.error = "Key: lowercase letters, digits, '.', '_' and '-', such as 7376-stale-quotes.";
       return cx.notify();
@@ -1074,11 +1198,14 @@ export default class Workstreams extends View {
       this.error = "Issue: a popularlab/product issue number.";
       return cx.notify();
     }
+    this.runPrompt(["new", key, ...(issue ? ["--issue", issue] : []), ...(title ? ["--title", title] : [])], key, cx);
+  }
+
+  runPrompt(args, key, cx) {
     this.creating = true;
     this.error = null;
     cx.notify();
     cx.spawn(async (cx) => {
-      const args = ["new", key, ...(issue ? ["--issue", issue] : []), ...(title ? ["--title", title] : [])];
       try {
         const r = await exec(SCRIPT(), args, { timeout: 60000 });
         if (r.code === 0) {
@@ -1110,23 +1237,28 @@ export default class Workstreams extends View {
     return v_flex().id("ws-prompt").track_focus(this.handle)
       .on_key_down((e, cx) => { if (e.key === "escape") { closeOverlay(p.overlay); cx.stop_propagation(); } })
       .size_full().min_h(0).p(18).gap(12).bg(t.popover).text_color(t.foreground)
-      .child(h_flex().items_center()
-        .child(div().flex_1().text_size(15).font_semibold().child("New workstream"))
-        .child(div().text_size(11).text_color(t.dim).child("Esc")))
-      .child(field("Key", "e.g. 7376-stale-quotes", this.fields.key))
+      .child(h_flex().items_center().gap(8)
+        .child(div().flex_none().text_size(15).font_semibold().child(this.editing ? "Rename workstream" : "New workstream"))
+        .when(Boolean(this.editing), (el) => el.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(this.editing)))
+        .when(!this.editing, (el) => el.child(div().flex_1()))
+        .child(div().flex_none().text_size(11).text_color(t.dim).child("Esc")))
+      .when(!this.editing, (el) => el.child(field("Key", "e.g. 7376-stale-quotes", this.fields.key)))
       .child(h_flex().gap(10)
-        .child(div().w(120).flex_none().child(field("Issue", "optional", this.fields.issue)))
+        .child(div().w(120).flex_none().child(field("Issue", this.editing ? "empty: none" : "optional", this.fields.issue)))
         .child(div().flex_1().min_w(0).child(field("Title", "from the issue if empty", this.fields.title))))
       .child(div().text_size(11.5).text_color(this.error ? t.blocked : t.dim)
-        .child(this.error ?? "Makes the home folder only. Add repos with the workstreams skill, which names branches the repo's way."))
+        .child(this.error ?? (this.editing
+          ? "Updates AGENTS.md's heading and issue line and the spaces' names. The key and folder stay."
+          : "Makes the home folder only. Add repos with the workstreams skill, which names branches the repo's way.")))
       .child(h_flex().gap(8).justify_end()
         .child(action("wsp-cancel", "Cancel", false, () => closeOverlay(p.overlay)))
-        .child(action("wsp-make", this.creating ? "Making…" : "Make", true, (cx) => this.submit(cx))));
+        .child(action("wsp-make", this.creating ? (this.editing ? "Saving…" : "Making…") : this.editing ? "Save" : "Make", true, (cx) => this.submit(cx))));
   }
 
   render() {
     const t = theme();
-    if (props()?.newStream) return this.renderPrompt(t);
+    if (props()?.newStream || props()?.editStream) return this.renderPrompt(t);
+    if (props()?.wsMenu) return this.renderMenu(t);
     return this.detail ? this.renderDetail(t) : this.renderList(t);
   }
 }
