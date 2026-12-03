@@ -776,15 +776,17 @@ export default class Workstreams extends View {
     return [
       ...(m.homes.length ? sec("sec-home", "Home", m.homes.length, m.homes.flatMap((r) => this.plainRow(r, t, selected, true))) : []),
       ...sec("sec-ws", "Workstreams", live.length, m.streams.length ? live.map((r) => this.wsRow(r, t, selected, true)) : [div().px(8).pb(6).text_size(12).text_color(t.dim).child("None yet. Start one with + or the workstreams skill.")], { extra: plus }),
-      ...(parked.length ? sec("sec-ws-parked", "Parked", parked.length, parked.map((r) => this.wsRow(r, t, selected, true))) : []),
       ...sec("sec-co", "Checkouts", m.checkouts.length, m.checkouts.flatMap((r) => this.plainRow(r, t, selected, true))),
-      h_flex().id("ws-open-repo").h(28).flex_none().px(8).items_center().rounded(7).text_size(12).text_color(t.dim)
+      h_flex().id("ws-open-repo").w_full().h(30).flex_none().mt(4).mb(8).gap(6).items_center().justify_center().rounded(7)
+        .border_1().border_color(t.border).bg(t.raised).text_size(12).text_color(t.muted).cursor_pointer()
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
         .on_click((_e, cx) => cx.spawn(async () => {
           const folder = await pickFolder({ prompt: "Open" });
           if (folder) run("space.new", { folder });
         }))
-        .child("+ Open repo…"),
+        .child(svg("mods/workspace-chrome/plus.svg").size(12))
+        .child("Open repo…"),
+      ...(parked.length ? sec("sec-ws-parked", "Parked", parked.length, parked.map((r) => this.wsRow(r, t, selected, true))) : []),
       ...(clean.length ? sec("sec-clean", "Clean up", clean.length, [
         h_flex().id("row-cleanup").h(28).flex_none().px(8).gap(8).items_center().justify_between().rounded(7).cursor_pointer()
           .when(on, (el) => el.bg(t.selected))
