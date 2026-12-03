@@ -415,6 +415,14 @@ const quiet = (t, id, label, action, opts = {}) => div().id(id).flex_none().text
   .hover((s) => s.text_color(opts.danger ? t.blocked : t.foreground))
   .on_click((_e, cx) => { cx.stop_propagation(); action(cx); }).child(label);
 
+/** Blends `b` into `a` by `w` (0–1); both are `#rrggbb` theme colors, and any alpha is dropped. */
+function mix(a, b, w) {
+  const ch = (c) => [1, 3, 5].map((i) => parseInt(c?.slice(i, i + 2), 16));
+  const [x, y] = [ch(a), ch(b)];
+  if ([...x, ...y].some(Number.isNaN)) return a;
+  return `#${x.map((v, i) => Math.round(v + (y[i] - v) * w).toString(16).padStart(2, "0")).join("")}`;
+}
+
 const button = (t, id, label, action, opts = {}) => h_flex().id(id).h(26).px(10).flex_none().items_center().rounded(6)
   .border_1().border_color(opts.danger ? t.blocked : t.input).bg(t.raised).text_size(12)
   .text_color(opts.danger ? t.blocked : t.foreground).cursor_pointer().hover((s) => s.bg(t.hover))
@@ -945,7 +953,9 @@ export default class Workstreams extends View {
   }
 
   renderDetail(t) {
-    const shell = (el) => v_flex().size_full().min_h(0).bg(t.chrome).border_t(1).border_color(t.border).text_size(12.5).child(el);
+    // A wash of the theme's accent sets the detail apart from the list above it.
+    const shell = (el) => v_flex().size_full().min_h(0).bg(mix(t.chrome, t.accent, 0.08))
+      .border_t(2).border_color(mix(t.chrome, t.accent, 0.45)).text_size(12.5).child(el);
     // overflow_y_scrollbar() wraps its element, so the flex sizing never bounds it and it grows instead of scrolling.
     const scroller = (children) => div().flex_1().min_h(0).relative()
       .child(v_flex().id("ws-detail").absolute().inset_0().px(14).pt(10).pb(14).gap(8).overflow_y_scroll().children(children))
