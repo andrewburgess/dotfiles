@@ -834,15 +834,19 @@ export default class Workstreams extends View {
     try { localStorage.setItem("open", JSON.stringify(this.open)); } catch {}
   }
 
-  /** Folds or unfolds a Tree row; only folded rows are stored, so closed spaces leave nothing behind. */
-  foldRow(row, folded) {
-    if (folded) this.open[`row:${row.id}`] = false;
-    else delete this.open[`row:${row.id}`];
+  /**
+   * Folds or unfolds a Tree row, or one of a workstream's groups (`part`, "shells" or "agents").
+   * Only folded ones are stored, so closed spaces leave nothing behind.
+   */
+  foldRow(row, folded, part = "") {
+    const key = `row:${row.id}${part ? `:${part}` : ""}`;
+    if (folded) this.open[key] = false;
+    else delete this.open[key];
     this.saveOpen();
   }
 
-  rowFolded(row) {
-    return this.open?.[`row:${row.id}`] === false;
+  rowFolded(row, part = "") {
+    return this.open?.[`row:${row.id}${part ? `:${part}` : ""}`] === false;
   }
 
   /** A Tree row's lines: its agents and tabs, or while folded one line counting them. */
@@ -862,14 +866,23 @@ export default class Workstreams extends View {
       ...this.agentLines({ ...row, agents: lead }, t, on),
       ...this.tabLines({ ...row, tabs: row.tabs.filter((x) => x.view) }, t, on, lead.length ? 30 : 18),
     ];
-    // A group after another gets a small heading so the groups read apart.
-    const group = (title, lines) => {
+    // A group after another gets a small heading so the groups read apart; folding it leaves the
+    // heading with its counts.
+    const group = (part, title, lines, agents, tabs) => {
       if (!lines.length) return;
-      if (out.length) out.push(div().h(24).flex_none().pl(18).pt(6).pb(2).text_size(10.5).text_color(t.dim).child(title));
-      out.push(...lines);
+      if (!out.length) return out.push(...lines);
+      const folded = this.rowFolded(row, part);
+      out.push(h_flex().id(`grp-${row.id}-${part}`).h(24).flex_none().pl(18).pr(8).pt(6).pb(2).gap(10).items_center()
+        .text_size(10.5).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground))
+        .on_click((_e, cx) => { this.foldRow(row, !folded, part); cx.notify(); })
+        .child(div().flex_none().child(title))
+        .when(folded, (el) => el.children(this.counts(t, agents, tabs)))
+        .child(div().flex_1())
+        .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(10).flex_none()));
+      if (!folded) out.push(...lines);
     };
-    group("Shells", this.tabLines({ ...row, tabs: shells }, t, on));
-    group("Agents", this.agentLines({ ...row, agents: others }, t, on));
+    group("shells", "Shells", this.tabLines({ ...row, tabs: shells }, t, on), [], shells);
+    group("agents", "Agents", this.agentLines({ ...row, agents: others }, t, on), others, []);
     return out;
   }
 
@@ -885,22 +898,26 @@ export default class Workstreams extends View {
 
   /** A folded row's one line: how many of its agents are in each state, then its other tabs. */
   rowSummary(row, t, on) {
-    const n = (l) => row.agents.filter((a) => agentLane(a) === l).length;
-    const blocked = row.agents.some((a) => a.status === "blocked");
+    return h_flex().id(`sum-${row.id}`).h(22).flex_none().pl(18).pr(8).gap(10).items_center().rounded(6).text_size(11.5).cursor_pointer()
+      .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
+      .on_click((_e, cx) => { this.foldRow(row, false); cx.notify(); })
+      .children(this.counts(t, row.agents, row.tabs));
+  }
+
+  /** How many agents are in each state, then how many tabs, each in its state's color. */
+  counts(t, agents, tabs) {
+    const n = (l) => agents.filter((a) => agentLane(a) === l).length;
+    const blocked = agents.some((a) => a.status === "blocked");
     const dot = (c) => div().size(7).rounded(4).bg(c);
-    const parts = [
+    return [
       [n("turn"), dot(blocked ? t.blocked : t.done), "waiting", blocked ? t.blocked : t.done],
       [n("working"), svg("mods/workspace-chrome/spinner.svg").size(11).text_color(t.working).spin(900), "working", t.working],
       [n("parked"), null, "parked", t.dim],
       [n("idle"), div().size(7).rounded(4).border(1.5).border_color(t.idle ?? t.dim), "idle", t.muted],
-      [row.tabs.length, null, row.tabs.length === 1 ? "tab" : "tabs", t.dim],
-    ].filter(([count]) => count > 0);
-    return h_flex().id(`sum-${row.id}`).h(22).flex_none().pl(18).pr(8).gap(10).items_center().rounded(6).text_size(11.5).cursor_pointer()
-      .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
-      .on_click((_e, cx) => { this.foldRow(row, false); cx.notify(); })
-      .children(parts.map(([count, icon, text, color]) => h_flex().flex_none().gap(4).items_center().text_color(color)
-        .when(Boolean(icon), (el) => el.child(icon))
-        .child(`${count} ${text}`)));
+      [tabs.length, null, tabs.length === 1 ? "tab" : "tabs", t.dim],
+    ].filter(([count]) => count > 0).map(([count, icon, text, color]) => h_flex().flex_none().gap(4).items_center().text_color(color)
+      .when(Boolean(icon), (el) => el.child(icon))
+      .child(`${count} ${text}`));
   }
 
   /** A section header's count and Show/Hide switch. */
