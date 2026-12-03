@@ -770,13 +770,19 @@ export default class Workstreams extends View {
       .child(svg("mods/workspace-chrome/plus.svg").size(14));
     const clean = toClean();
     const on = selected === "cleanup";
-    // Workstreams whose agents are all parked move to their own section.
-    const parked = m.streams.filter((r) => lane(r) === "parked");
-    const live = m.streams.filter((r) => !parked.includes(r));
+    // Rows whose agents are all parked move to their own section.
+    const isParked = (r) => lane(r) === "parked";
+    const live = m.streams.filter((r) => !isParked(r));
+    const homes = m.homes.filter((r) => !isParked(r));
+    const checkouts = m.checkouts.filter((r) => !isParked(r));
+    const parked = [
+      ...m.streams.filter(isParked).map((r) => this.wsRow(r, t, selected, true)),
+      ...[...m.homes, ...m.checkouts].filter(isParked).flatMap((r) => this.plainRow(r, t, selected, true)),
+    ];
     return [
-      ...(m.homes.length ? sec("sec-home", "Home", m.homes.length, m.homes.flatMap((r) => this.plainRow(r, t, selected, true))) : []),
+      ...(homes.length ? sec("sec-home", "Home", homes.length, homes.flatMap((r) => this.plainRow(r, t, selected, true))) : []),
       ...sec("sec-ws", "Workstreams", live.length, m.streams.length ? live.map((r) => this.wsRow(r, t, selected, true)) : [div().px(8).pb(6).text_size(12).text_color(t.dim).child("None yet. Start one with + or the workstreams skill.")], { extra: plus }),
-      ...sec("sec-co", "Checkouts", m.checkouts.length, m.checkouts.flatMap((r) => this.plainRow(r, t, selected, true))),
+      ...sec("sec-co", "Checkouts", checkouts.length, checkouts.flatMap((r) => this.plainRow(r, t, selected, true))),
       h_flex().id("ws-open-repo").w_full().h(30).flex_none().mt(4).mb(8).gap(6).items_center().justify_center().rounded(7)
         .border_1().border_color(t.border).bg(t.raised).text_size(12).text_color(t.muted).cursor_pointer()
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -786,7 +792,7 @@ export default class Workstreams extends View {
         }))
         .child(svg("mods/workspace-chrome/plus.svg").size(12))
         .child("Open repo…"),
-      ...(parked.length ? sec("sec-ws-parked", "Parked", parked.length, parked.map((r) => this.wsRow(r, t, selected, true))) : []),
+      ...(parked.length ? sec("sec-ws-parked", "Parked", parked.length, parked) : []),
       ...(clean.length ? sec("sec-clean", "Clean up", clean.length, [
         h_flex().id("row-cleanup").h(28).flex_none().px(8).gap(8).items_center().justify_between().rounded(7).cursor_pointer()
           .when(on, (el) => el.bg(t.selected))
