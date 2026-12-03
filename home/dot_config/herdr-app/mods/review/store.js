@@ -208,9 +208,9 @@ function reach(edges, start) {
  * covers the Branch view); "changed" when the file has reviewed changes that don't; else "none".
  * @returns `{ state, since, at }`: `since` is the furthest reviewed blob reachable from the old side
  *   (for a "changes since your review" diff) and `at` when it was reviewed; both null if there is none
+ * @param edges The file's reviewed changes; pass them when already read, since reading shared marks copies every repo's
  */
-export function reviewCover(session, file) {
-  const edges = edgesOf(session, file.path);
+export function reviewCover(session, file, edges = edgesOf(session, file.path)) {
   if (!edges.length) return { state: "none", since: null, at: null };
   const from = node(file.base), to = node(file.sig), seen = reach(edges, from);
   if (seen.has(to) && from !== to) return { state: "done", since: null, at: seen.get(to).at };
@@ -229,7 +229,7 @@ export const reviewState = (session, file) => reviewCover(session, file).state;
  */
 export function reviewStates(session, files) {
   const marks = (shared(REVIEWED) ?? {})[session?.repo] ?? {};
-  return new Map(files.map((f) => [f.path, marks[f.path]?.length ? reviewState(session, f) : "none"]));
+  return new Map(files.map((f) => [f.path, marks[f.path]?.length ? reviewCover(session, f, marks[f.path]).state : "none"]));
 }
 
 /**

@@ -384,7 +384,11 @@ export class Panel {
   reviewKey() { return this.root && this.scope ? `${this.on ?? ""}:${this.root}:${this.mode}:${this.scope.id}` : null; }
 
   /** Files in the order the list shows them, which is also the diff tab's next/previous order. */
-  ordered() { return prefs().listing === "tree" ? treeFiles(buildTree(this.files)) : this.files; }
+  ordered() {
+    if (prefs().listing !== "tree") return this.files;
+    if (this.treeOrderOf !== this.files) { this.treeOrderOf = this.files; this.treeOrder = treeFiles(buildTree(this.files)); }
+    return this.treeOrder;
+  }
 
   /** What the space's diff tab needs to load and navigate this list. */
   session() {
@@ -577,7 +581,7 @@ export class Panel {
       .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openFileMenu(fileTarget(s, f)); })
       .child(div().id(`reviewed-${f.path}`).cursor_pointer().on_click((_e, cx) => { cx.stop_propagation(); this.toggleReviewed(f, cx); }).child(this.box(t, state)))
       .child(div().w(12).flex_none().text_size(13).text_color(f.status === "A" ? t.ansi2 : f.status === "D" || f.status === "U" ? t.ansi1 : t.blocked).child(f.status))
-      .child(image(fileIcon(name, settings().dark !== false)).size(16).flex_none())
+      .child(image(fileIcon(name, ctx.dark)).size(16).flex_none())
       .child(h_flex().flex_1().min_w(0).when(state === "done" || f.generated, (e) => e.opacity(0.6))
         .when(!ctx.tree && parts.length > 0, (e) => e.child(div().text_color(t.dim).truncate().child(parts.join("/") + "/")))
         .child(div().max_w(260).min_w(0).truncate().child(name)))
@@ -608,7 +612,7 @@ export class Panel {
         .hover((st) => st.bg(t.hover)).on_click(() => this.toggleDir(d.path))
         .child(div().w(12).flex_none().text_size(11).text_color(t.dim).child(shut ? "▸" : "▾"))
         .child(div().id(`reviewed-dir-${d.path}`).cursor_pointer().on_click((_e, cx) => { cx.stop_propagation(); this.toggleDirReviewed(d, cx); }).child(this.box(t, state)))
-        .child(image(folderIcon(d.name.split("/").pop(), !shut, settings().dark !== false)).size(16).flex_none())
+        .child(image(folderIcon(d.name.split("/").pop(), !shut, ctx.dark)).size(16).flex_none())
         .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(`${d.name}/`))
         .child(div().flex_none().text_size(12).text_color(done === total ? t.ansi2 : t.dim).child(`${done}/${total}`)));
       if (!shut) this.treeRows(t, s, d, depth + 1, ctx, out);
@@ -657,7 +661,7 @@ export class Panel {
     const shown = p.hideReviewed && s ? this.files.filter((f) => states.get(f.path) !== "done") : this.files;
     const threads = {};
     for (const th of remoteOf(s?.remote)?.threads ?? []) if (!th.resolved) (threads[th.path] ??= []).push(th);
-    const ctx = { perFile, tree, threads, states, collapsed: new Set(p.collapsed[this.root] ?? []), current: s ? (shared(CURRENT) ?? {})[s.space] : null };
+    const ctx = { perFile, tree, threads, states, dark: settings().dark !== false, collapsed: new Set(p.collapsed[this.root] ?? []), current: s ? (shared(CURRENT) ?? {})[s.space] : null };
     const n = drafts.length, sent = this.history(t), remote = this.remoteSection(t);
 
     const header = h_flex().h(44).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
