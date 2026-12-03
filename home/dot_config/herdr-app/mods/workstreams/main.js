@@ -189,7 +189,8 @@ function model(streams, info, sp, ps) {
       if (!tab.named && mine.length && mine.every((x) => x.terminal && x.program?.shell)) continue;
       const p = ps.find((x) => x.tab === tab.id && x.focused) ?? ps.find((x) => x.tab === tab.id && x.terminal) ?? ps.find((x) => x.tab === tab.id);
       const label = p ? agentLabel({ program: p.program, title: p.name ?? p.title, tab_name: tab.name }, tab) : tab.name;
-      r.tabs.push({ tab, pane: p?.pane ?? null, label, who: (p?.program?.name ?? "").split(" ")[0] });
+      // A view (an issue, a review) is a tab with no terminal in it.
+      r.tabs.push({ tab, pane: p?.pane ?? null, label, who: (p?.program?.name ?? "").split(" ")[0], view: !mine.some((x) => x.terminal) });
     }
   }
   return { homes: loose.filter((x) => x.kind === "home"), streams: wsRows, checkouts, rowOf, keyOf, repoOf };
@@ -739,7 +740,7 @@ export default class Workstreams extends View {
       const open = this.open[id] ?? start;
       const fold = this.fold(t, `${id}-fold`, n, open, () => {
         this.open[id] = !open;
-        try { localStorage.setItem("open", JSON.stringify(this.open)); } catch {}
+        this.saveOpen();
       });
       return [
         h_flex().id(id).h(40).flex_none().pl(8).pr(2).pt(12).items_center().justify_between().text_size(16).text_color(t.dim)
@@ -829,6 +830,79 @@ export default class Workstreams extends View {
     ];
   }
 
+  saveOpen() {
+    try { localStorage.setItem("open", JSON.stringify(this.open)); } catch {}
+  }
+
+  /** Folds or unfolds a Tree row; only folded rows are stored, so closed spaces leave nothing behind. */
+  foldRow(row, folded) {
+    if (folded) this.open[`row:${row.id}`] = false;
+    else delete this.open[`row:${row.id}`];
+    this.saveOpen();
+  }
+
+  rowFolded(row) {
+    return this.open?.[`row:${row.id}`] === false;
+  }
+
+  /** A Tree row's lines: its agents and tabs, or while folded one line counting them. */
+  rowLines(row, t, on, withTabs) {
+    if (!withTabs) return this.agentLines(row, t, on);
+    if (this.rowFolded(row)) return [this.rowSummary(row, t, on)];
+    if (row.kind === "ws") return this.wsLines(row, t, on);
+    return [...this.agentLines(row, t, on), ...this.tabLines(row, t, on)];
+  }
+
+  /** A workstream's lines: its lead with the views (issue, review) under it, then shells, then the other agents. */
+  wsLines(row, t, on) {
+    const lead = row.agents.filter((a) => this.wsRepo(row, a) === "home");
+    const others = row.agents.filter((a) => !lead.includes(a));
+    const shells = row.tabs.filter((x) => !x.view);
+    const out = [
+      ...this.agentLines({ ...row, agents: lead }, t, on),
+      ...this.tabLines({ ...row, tabs: row.tabs.filter((x) => x.view) }, t, on, lead.length ? 30 : 18),
+    ];
+    // A group after another gets a small heading so the groups read apart.
+    const group = (title, lines) => {
+      if (!lines.length) return;
+      if (out.length) out.push(div().h(24).flex_none().pl(18).pt(6).pb(2).text_size(10.5).text_color(t.dim).child(title));
+      out.push(...lines);
+    };
+    group("Shells", this.tabLines({ ...row, tabs: shells }, t, on));
+    group("Agents", this.agentLines({ ...row, agents: others }, t, on));
+    return out;
+  }
+
+  /** The chevron that folds a Tree row; rows without lines get none. */
+  rowFold(row, t, withTabs) {
+    if (!withTabs || !(row.agents.length + row.tabs.length)) return null;
+    const folded = this.rowFolded(row);
+    return div().id(`fold-${row.id}`).flex_none().text_color(t.dim).hover((s) => s.text_color(t.foreground))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { cx.stop_propagation(); this.foldRow(row, !folded); cx.notify(); })
+      .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(12));
+  }
+
+  /** A folded row's one line: how many of its agents are in each state, then its other tabs. */
+  rowSummary(row, t, on) {
+    const n = (l) => row.agents.filter((a) => agentLane(a) === l).length;
+    const blocked = row.agents.some((a) => a.status === "blocked");
+    const dot = (c) => div().size(7).rounded(4).bg(c);
+    const parts = [
+      [n("turn"), dot(blocked ? t.blocked : t.done), "waiting", blocked ? t.blocked : t.done],
+      [n("working"), svg("mods/workspace-chrome/spinner.svg").size(11).text_color(t.working).spin(900), "working", t.working],
+      [n("parked"), null, "parked", t.dim],
+      [n("idle"), div().size(7).rounded(4).border(1.5).border_color(t.idle ?? t.dim), "idle", t.muted],
+      [row.tabs.length, null, row.tabs.length === 1 ? "tab" : "tabs", t.dim],
+    ].filter(([count]) => count > 0);
+    return h_flex().id(`sum-${row.id}`).h(22).flex_none().pl(18).pr(8).gap(10).items_center().rounded(6).text_size(11.5).cursor_pointer()
+      .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
+      .on_click((_e, cx) => { this.foldRow(row, false); cx.notify(); })
+      .children(parts.map(([count, icon, text, color]) => h_flex().flex_none().gap(4).items_center().text_color(color)
+        .when(Boolean(icon), (el) => el.child(icon))
+        .child(`${count} ${text}`)));
+  }
+
   /** A section header's count and Show/Hide switch. */
   fold(t, id, n, open, toggle) {
     return h_flex().id(id).gap(6).pr(6).items_center().cursor_pointer().text_size(11.5).text_color(t.dim)
@@ -888,9 +962,9 @@ export default class Workstreams extends View {
   }
 
   // Lines for the row's tabs without an agent (Tree view only), after its agents.
-  tabLines(row, t, on) {
+  tabLines(row, t, on, indent = 18) {
     return row.tabs.map(({ tab, pane, label, who }) =>
-      h_flex().id(`tab-${tab.id}`).h(22).flex_none().pl(18).pr(8).gap(6).items_center().rounded(6).text_size(12).cursor_pointer()
+      h_flex().id(`tab-${tab.id}`).h(22).flex_none().pl(indent).pr(8).gap(6).items_center().rounded(6).text_size(12).cursor_pointer()
         .when(tab.settled, (el) => el.opacity(0.6))
         .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
         .on_click(() => (pane ? run("pane.focus", { pane }) : run("tab.select", { id: tab.id })))
@@ -913,12 +987,14 @@ export default class Workstreams extends View {
     const st = row.stream;
     const open = row.spaces.length > 0;
     const on = selected === row.id;
+    const fold = this.rowFold(row, t, withTabs);
     return v_flex().flex_none().py(3).border_b(1).border_color(t.border).when(lane(row) === "parked", (el) => el.opacity(0.6))
       .child(this.group(on, t, this.rowShell(`row-${row.id}${row.part ? `-${row.part}` : ""}`, on, t, row)
         .tooltip(`${st.issue ? `#${st.issue.number} ` : ""}${st.title}`)
         .when(Boolean(st.issue), (el) => el.child(div().flex_none().text_size(11.5).text_color(t.dim).child(String(st.issue.number))))
-        .child(div().flex_1().min_w(0).truncate().text_color(open ? t.foreground : t.muted).child(st.title || st.key)),
-      [...this.agentLines(row, t, on), ...(withTabs ? this.tabLines(row, t, on) : [])]));
+        .child(div().flex_1().min_w(0).truncate().text_color(open ? t.foreground : t.muted).child(st.title || st.key))
+        .when(Boolean(fold), (el) => el.child(fold)),
+      this.rowLines(row, t, on, withTabs)));
   }
 
   plainRow(row, t, selected, withTabs = false) {
@@ -929,11 +1005,13 @@ export default class Workstreams extends View {
     const name = s.named || !g ? s.name : g.name;
     const branch = g && g.branch.toLowerCase() !== name.toLowerCase() ? g.branch : "";
     const on = selected === row.id;
+    const fold = this.rowFold(row, t, withTabs);
     return [this.group(on, t, this.rowShell(`row-${row.id}${row.part ? `-${row.part}` : ""}`, on, t, row)
       .child(h_flex().flex_1().min_w(0).gap(7).items_center()
         .child(div().flex_none().max_w(160).truncate().text_color(t.foreground).child(name))
-        .when(Boolean(branch), (el) => el.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(branch)))),
-    [...this.agentLines(row, t, on), ...(withTabs ? this.tabLines(row, t, on) : [])]).when(lane(row) === "parked", (el) => el.opacity(0.6))];
+        .when(Boolean(branch), (el) => el.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(branch))))
+      .when(Boolean(fold), (el) => el.child(fold)),
+    this.rowLines(row, t, on, withTabs)).when(lane(row) === "parked", (el) => el.opacity(0.6))];
   }
 
   // A rail cell: a workstream's issue number, else the row's place in the list, and a dot when an agent needs you.
