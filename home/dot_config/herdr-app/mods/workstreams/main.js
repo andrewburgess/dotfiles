@@ -137,7 +137,7 @@ function agentLabel(a, tab) {
  *   to the place whose git it shows, and (in a workstream) to its repo or "home"
  */
 function model(streams, info, sp, ps) {
-  const wsRows = streams.map((st) => ({ id: `ws:${st.key}`, kind: "ws", stream: st, spaces: [], agents: [] }));
+  const wsRows = streams.map((st) => ({ id: `ws:${st.key}`, kind: "ws", stream: st, spaces: [], agents: [], tabs: [] }));
   const rowOf = new Map(), keyOf = new Map(), repoOf = new Map();
   const loose = [];
   for (const s of sp) {
@@ -157,7 +157,7 @@ function model(streams, info, sp, ps) {
     if (!row) {
       const key = placeKey(s.machine, place(s, ps));
       const g = info[key];
-      row = { id: `sp:${s.id}`, kind: section(f, g), space: s, spaces: [s], key, g, agents: [] };
+      row = { id: `sp:${s.id}`, kind: section(f, g), space: s, spaces: [s], key, g, agents: [], tabs: [] };
       keyOf.set(s.id, key);
       loose.push(row);
     }
@@ -172,10 +172,25 @@ function model(streams, info, sp, ps) {
   const checkouts = [...groups.values()].flatMap((g) => g.sort((x, y) => Number(Boolean(x.g?.linked)) - Number(Boolean(y.g?.linked))));
   const tabs = new Map(sp.flatMap((s) => s.tabs.map((t) => [t.id, t])));
   const turns = shared(TURN) ?? {};
-  for (const a of agents()) {
+  const all = agents();
+  for (const a of all) {
     const r = rowOf.get(a.space);
     const tab = tabs.get(a.tab);
     if (r) r.agents.push({ ...a, label: agentLabel(a, tab), changedAt: tab?.changed_at ?? null, turn: turns[a.address] ?? null, settled: Boolean(tab?.settled) });
+  }
+  // Tabs with no agent in them, such as a dev server or a shell.
+  const withAgent = new Set(all.map((a) => a.tab));
+  for (const s of sp) {
+    const r = rowOf.get(s.id);
+    for (const tab of s.tabs) {
+      if (withAgent.has(tab.id)) continue;
+      // A shell's program is the shell only while nothing runs in it; unnamed tabs of idle shells stay out.
+      const mine = ps.filter((x) => x.tab === tab.id);
+      if (!tab.named && mine.length && mine.every((x) => x.terminal && x.program?.shell)) continue;
+      const p = ps.find((x) => x.tab === tab.id && x.focused) ?? ps.find((x) => x.tab === tab.id && x.terminal) ?? ps.find((x) => x.tab === tab.id);
+      const label = p ? agentLabel({ program: p.program, title: p.name ?? p.title, tab_name: tab.name }, tab) : tab.name;
+      r.tabs.push({ tab, pane: p?.pane ?? null, label, who: (p?.program?.name ?? "").split(" ")[0] });
+    }
   }
   return { homes: loose.filter((x) => x.kind === "home"), streams: wsRows, checkouts, rowOf, keyOf, repoOf };
 }
@@ -759,10 +774,10 @@ export default class Workstreams extends View {
     const parked = m.streams.filter((r) => lane(r) === "parked");
     const live = m.streams.filter((r) => !parked.includes(r));
     return [
-      ...(m.homes.length ? sec("sec-home", "Home", m.homes.length, m.homes.flatMap((r) => this.plainRow(r, t, selected))) : []),
-      ...sec("sec-ws", "Workstreams", live.length, m.streams.length ? live.map((r) => this.wsRow(r, t, selected)) : [div().px(8).pb(6).text_size(12).text_color(t.dim).child("None yet. Start one with + or the workstreams skill.")], { extra: plus }),
-      ...(parked.length ? sec("sec-ws-parked", "Parked", parked.length, parked.map((r) => this.wsRow(r, t, selected))) : []),
-      ...sec("sec-co", "Checkouts", m.checkouts.length, m.checkouts.flatMap((r) => this.plainRow(r, t, selected))),
+      ...(m.homes.length ? sec("sec-home", "Home", m.homes.length, m.homes.flatMap((r) => this.plainRow(r, t, selected, true))) : []),
+      ...sec("sec-ws", "Workstreams", live.length, m.streams.length ? live.map((r) => this.wsRow(r, t, selected, true)) : [div().px(8).pb(6).text_size(12).text_color(t.dim).child("None yet. Start one with + or the workstreams skill.")], { extra: plus }),
+      ...(parked.length ? sec("sec-ws-parked", "Parked", parked.length, parked.map((r) => this.wsRow(r, t, selected, true))) : []),
+      ...sec("sec-co", "Checkouts", m.checkouts.length, m.checkouts.flatMap((r) => this.plainRow(r, t, selected, true))),
       h_flex().id("ws-open-repo").h(28).flex_none().px(8).items_center().rounded(7).text_size(12).text_color(t.dim)
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
         .on_click((_e, cx) => cx.spawn(async () => {
@@ -856,6 +871,21 @@ export default class Workstreams extends View {
     });
   }
 
+  // Lines for the row's tabs without an agent (Tree view only), after its agents.
+  tabLines(row, t, on) {
+    return row.tabs.map(({ tab, pane, label, who }) =>
+      h_flex().id(`tab-${tab.id}`).h(22).flex_none().pl(18).pr(8).gap(6).items_center().rounded(6).text_size(12).cursor_pointer()
+        .when(tab.settled, (el) => el.opacity(0.6))
+        .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
+        .on_click(() => (pane ? run("pane.focus", { pane }) : run("tab.select", { id: tab.id })))
+        .on_mouse_down("right", (_e, cx) => {
+          cx.stop_propagation();
+          this.popMenu({ agMenu: tab.id, tab: tab.id, pane, park: tab.settled ? "back" : null });
+        })
+        .when(Boolean(who), (el) => el.child(div().flex_none().text_color(t.dim).child(who)))
+        .child(div().flex_1().min_w(0).truncate().text_color(tab.active ? t.foreground : t.muted).child(label)));
+  }
+
   wsRepo(row, a) {
     const s = row.spaces.find((x) => x.id === a.space);
     if (!s) return null;
@@ -863,7 +893,7 @@ export default class Workstreams extends View {
     return row.stream.worktrees.find((w) => inside(f, w.path))?.repo ?? "home";
   }
 
-  wsRow(row, t, selected) {
+  wsRow(row, t, selected, withTabs = false) {
     const st = row.stream;
     const open = row.spaces.length > 0;
     const on = selected === row.id;
@@ -872,10 +902,10 @@ export default class Workstreams extends View {
         .tooltip(`${st.issue ? `#${st.issue.number} ` : ""}${st.title}`)
         .when(Boolean(st.issue), (el) => el.child(div().flex_none().text_size(11.5).text_color(t.dim).child(String(st.issue.number))))
         .child(div().flex_1().min_w(0).truncate().text_color(open ? t.foreground : t.muted).child(st.title || st.key)),
-      this.agentLines(row, t, on)));
+      [...this.agentLines(row, t, on), ...(withTabs ? this.tabLines(row, t, on) : [])]));
   }
 
-  plainRow(row, t, selected) {
+  plainRow(row, t, selected, withTabs = false) {
     const s = row.space;
     const g = row.g;
     // A checkout reads "repo  branch"; a space someone named keeps its name. The branch goes
@@ -887,7 +917,7 @@ export default class Workstreams extends View {
       .child(h_flex().flex_1().min_w(0).gap(7).items_center()
         .child(div().flex_none().max_w(160).truncate().text_color(t.foreground).child(name))
         .when(Boolean(branch), (el) => el.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(branch)))),
-    this.agentLines(row, t, on)).when(lane(row) === "parked", (el) => el.opacity(0.6))];
+    [...this.agentLines(row, t, on), ...(withTabs ? this.tabLines(row, t, on) : [])]).when(lane(row) === "parked", (el) => el.opacity(0.6))];
   }
 
   // A rail cell: a workstream's issue number, else the row's place in the list, and a dot when an agent needs you.
@@ -1062,7 +1092,7 @@ export default class Workstreams extends View {
     if (p.agMenu) {
       const id = p.tab;
       return [
-        ["Focus", "terminal", () => run("pane.focus", { pane: p.pane })],
+        ["Focus", "terminal", () => (p.pane ? run("pane.focus", { pane: p.pane }) : run("tab.select", { id }))],
         ["Rename tab", "square-pen", () => run("tab.rename", { id })],
         ...(p.park === "park" ? [["Park", "pin", () => run("tab.settle", { id })]] : []),
         ...(p.park === "back" ? [["Bring back", "pin-off", () => run("tab.unsettle", { id })]] : []),
