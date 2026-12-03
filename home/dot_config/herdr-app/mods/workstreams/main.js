@@ -7,7 +7,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, InputState, Input, Scrollbar } from "gpui-base";
-import { spaces, panes, agents, run, exec, home, checking, readTextFile, pickFolder, openOverlay, closeOverlay, props, theme, settings, shared, setShared, watchFolder, window, layout, notify } from "herdr";
+import { spaces, panes, agents, focused, run, exec, home, checking, readTextFile, pickFolder, openOverlay, closeOverlay, props, theme, settings, shared, setShared, watchFolder, window, layout, notify } from "herdr";
 import { openItem } from "./open-item.js";
 
 const SCRIPT = () => `${home()}/.claude/skills/workstreams/bin/herdr-stream`;
@@ -961,8 +961,10 @@ export default class Workstreams extends View {
   }
 
   // Lines under a row for every agent open in it, idle included, so the list doesn't shift as turns
-  // end. The focused agent reads brighter rather than taking a highlight of its own.
+  // end. The focused agent reads brighter rather than taking a highlight of its own; on Your turn,
+  // so do the ones waiting on you (Tree marks those with their dot only).
   agentLines(row, t, on) {
+    const here = focused()?.tab;
     return row.agents.map((a) => {
       const who = row.kind === "ws" && this.wsRepo(row, a) === "home" ? "Lead" : (a.program?.name ?? "").split(" ")[0];
       return h_flex().id(`ag-${a.address}`).h(22).flex_none().pl(18).pr(8).gap(6).items_center().rounded(6).text_size(12).cursor_pointer()
@@ -973,13 +975,15 @@ export default class Workstreams extends View {
           this.popMenu({ agMenu: a.address, tab: a.tab, pane: a.pane, park: waiting(a) ? "park" : a.settled ? "back" : null });
         })
         .when(Boolean(who), (el) => el.child(div().flex_none().text_color(t.dim).child(who)))
-        .child(div().flex_1().min_w(0).truncate().text_color(a.focused || waiting(a) ? t.foreground : t.muted).child(a.label))
+        .child(div().flex_1().min_w(0).truncate().text_color((a.focused && a.tab === here) || (this.mode === "turn" && waiting(a)) ? t.foreground : t.muted).child(a.label))
         .child(mark(t, a, true));
     });
   }
 
   // Lines for the row's tabs without an agent (Tree view only), after its agents.
   tabLines(row, t, on, indent = 18) {
+    // `tab.active` is only the tab its space shows; it stays set after you move to another space.
+    const here = focused()?.tab;
     return row.tabs.map(({ tab, pane, label, who }) =>
       h_flex().id(`tab-${tab.id}`).h(22).flex_none().pl(indent).pr(8).gap(6).items_center().rounded(6).text_size(12).cursor_pointer()
         .when(tab.settled, (el) => el.opacity(0.6))
@@ -990,7 +994,7 @@ export default class Workstreams extends View {
           this.popMenu({ agMenu: tab.id, tab: tab.id, pane, park: tab.settled ? "back" : null });
         })
         .when(Boolean(who), (el) => el.child(div().flex_none().text_color(t.dim).child(who)))
-        .child(div().flex_1().min_w(0).truncate().text_color(tab.active ? t.foreground : t.muted).child(label)));
+        .child(div().flex_1().min_w(0).truncate().text_color(tab.id === here ? t.foreground : t.muted).child(label)));
   }
 
   wsRepo(row, a) {
