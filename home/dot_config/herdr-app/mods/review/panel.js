@@ -583,8 +583,9 @@ export class Panel {
       .child(div().w(12).flex_none().text_size(13).text_color(f.status === "A" ? t.ansi2 : f.status === "D" || f.status === "U" ? t.ansi1 : t.blocked).child(f.status))
       .child(image(fileIcon(name, ctx.dark)).size(16).flex_none())
       .child(h_flex().flex_1().min_w(0).when(state === "done" || f.generated, (e) => e.opacity(0.6))
-        .when(!ctx.tree && parts.length > 0, (e) => e.child(div().text_color(t.dim).truncate().child(parts.join("/") + "/")))
-        .child(div().max_w(260).min_w(0).truncate().child(name)))
+        .when(!ctx.tree && parts.length > 0, (e) => e.child(div().min_w(0).text_color(t.dim).truncate().child(parts.join("/") + "/")))
+        // The name keeps its width and the folder path gives way; the name truncates only past the whole row.
+        .child(div().flex_shrink_0().max_w_full().truncate().child(name)))
       .when(state === "changed", (e) => e.child(div().flex_none().text_size(12).text_color(t.blocked).child("changed")))
       .when(f.generated, (e) => e.child(div().flex_none().px(4).rounded(3).border_1().border_color(t.border).text_size(11).text_color(t.dim).child("generated")))
       // One speech bubble per file: the draft count when there are drafts; a click comments on the whole file.
