@@ -18,6 +18,9 @@ OneDrive
 {{- if ne .chezmoi.os "darwin" }}
 .chezmoiscripts/macos/**
 .config/ghostty/config
+# herdr mods and keys are macOS-specific; other machines keep their own ports
+.config/herdr-app
+.claude/skills/workstreams
 {{- end }}
 
 {{- if ne .chezmoi.os "linux" }}
