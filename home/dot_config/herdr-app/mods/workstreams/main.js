@@ -199,6 +199,9 @@ function model(streams, info, sp, ps) {
 /** An agent waits on you: it's blocked, or it finished a turn you haven't answered or parked. */
 const waiting = (a) => a.status === "blocked" || Boolean(a.turn);
 
+/** Park is offered whenever the agent isn't busy and its tab isn't already put away. */
+const parkable = (a) => waiting(a) || (!a.settled && a.status !== "working");
+
 const LANES = ["turn", "working", "parked", "idle"];
 
 /** An agent's group on the Your turn view. */
@@ -972,7 +975,7 @@ export default class Workstreams extends View {
         .on_click(() => run("pane.focus", { pane: a.pane }))
         .on_mouse_down("right", (_e, cx) => {
           cx.stop_propagation();
-          this.popMenu({ agMenu: a.address, tab: a.tab, pane: a.pane, park: waiting(a) ? "park" : a.settled ? "back" : null });
+          this.popMenu({ agMenu: a.address, tab: a.tab, pane: a.pane, park: parkable(a) ? "park" : a.settled ? "back" : null });
         })
         .when(Boolean(who), (el) => el.child(div().flex_none().text_color(t.dim).child(who)))
         .child(div().flex_1().min_w(0).truncate().text_color((a.focused && a.tab === here) || (this.mode === "turn" && waiting(a)) ? t.foreground : t.muted).child(a.label))
@@ -1156,9 +1159,9 @@ export default class Workstreams extends View {
         .child(div().flex_none().text_color(t.dim).child(where === "home" ? "Lead" : (a.program?.name ?? "").split(" ")[0]))
         .child(div().flex_1().min_w(0).truncate().text_color(a.status === "idle" ? t.muted : t.foreground).child(a.label))
         .when(Boolean(where) && where !== "home", (el) => el.child(div().flex_none().max_w(110).truncate().text_size(11).text_color(t.dim).child(where)))
-        .when(waiting(a), (el) => el.child(quiet(t, `park-${a.address}`, "Park", () => run("tab.settle", { id: a.tab })).text_size(11)
+        .when(parkable(a), (el) => el.child(quiet(t, `park-${a.address}`, "Park", () => run("tab.settle", { id: a.tab })).text_size(11)
           .tooltip("Put its tab away until it needs you again")))
-        .when(a.settled && !waiting(a), (el) => el.child(quiet(t, `back-${a.address}`, "Bring back", () => run("tab.unsettle", { id: a.tab })).text_size(11)))
+        .when(a.settled && !parkable(a),(el) => el.child(quiet(t, `back-${a.address}`, "Bring back", () => run("tab.unsettle", { id: a.tab })).text_size(11)))
         .child(mark(t, a, true));
     }))];
   }
