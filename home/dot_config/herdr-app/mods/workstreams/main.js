@@ -190,7 +190,7 @@ function model(streams, info, sp, ps) {
       const p = ps.find((x) => x.tab === tab.id && x.focused) ?? ps.find((x) => x.tab === tab.id && x.terminal) ?? ps.find((x) => x.tab === tab.id);
       const label = p ? agentLabel({ program: p.program, title: p.name ?? p.title, tab_name: tab.name }, tab) : tab.name;
       // A view (an issue, a review) is a tab with no terminal in it.
-      r.tabs.push({ tab, pane: p?.pane ?? null, label, who: (p?.program?.name ?? "").split(" ")[0], view: !mine.some((x) => x.terminal) });
+      r.tabs.push({ tab, space: s.id, pane: p?.pane ?? null, label, who: (p?.program?.name ?? "").split(" ")[0], view: !mine.some((x) => x.terminal) });
     }
   }
   return { homes: loose.filter((x) => x.kind === "home"), streams: wsRows, checkouts, rowOf, keyOf, repoOf };
@@ -860,20 +860,24 @@ export default class Workstreams extends View {
     return [...this.agentLines(row, t, on), ...this.tabLines(row, t, on)];
   }
 
-  /** A workstream's lines: its lead with the views (issue, review) under it, then shells, then the other agents. */
+  /**
+   * A workstream's lines: its lead with the home's views (issue, review) under it, then the home's
+   * shells, then each repository's agents, views and shells.
+   */
   wsLines(row, t, on) {
-    const lead = row.agents.filter((a) => this.wsRepo(row, a) === "home");
-    const others = row.agents.filter((a) => !lead.includes(a));
-    const shells = row.tabs.filter((x) => !x.view);
+    const repoOf = (x) => this.wsRepo(row, x);
+    const lead = row.agents.filter((a) => repoOf(a) === "home");
+    const homeTabs = row.tabs.filter((x) => repoOf(x) === "home");
+    const shells = homeTabs.filter((x) => !x.view);
     const out = [
       ...this.agentLines({ ...row, agents: lead }, t, on),
-      ...this.tabLines({ ...row, tabs: row.tabs.filter((x) => x.view) }, t, on, lead.length ? 30 : 18),
+      ...this.tabLines({ ...row, tabs: homeTabs.filter((x) => x.view) }, t, on, lead.length ? 30 : 18),
     ];
     // A group after another gets a small heading so the groups read apart; folding it leaves the
-    // heading with its counts.
-    const group = (part, title, lines, agents, tabs) => {
+    // heading with its counts. Repository groups always keep theirs, since it says where they run.
+    const group = (part, title, lines, agents, tabs, always = false) => {
       if (!lines.length) return;
-      if (!out.length) return out.push(...lines);
+      if (!out.length && !always) return out.push(...lines);
       const folded = this.rowFolded(row, part);
       out.push(h_flex().id(`grp-${row.id}-${part}`).h(24).flex_none().pl(18).pr(8).pt(6).pb(2).gap(10).items_center()
         .text_size(10.5).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground))
@@ -885,7 +889,15 @@ export default class Workstreams extends View {
       if (!folded) out.push(...lines);
     };
     group("shells", "Shells", this.tabLines({ ...row, tabs: shells }, t, on), [], shells);
-    group("agents", "Agents", this.agentLines({ ...row, agents: others }, t, on), others, []);
+    const elsewhere = [...row.agents, ...row.tabs].filter((x) => repoOf(x) !== "home");
+    const repos = [...new Set(elsewhere.map(repoOf))].sort((x, y) => this.repoRank(row, x) - this.repoRank(row, y));
+    for (const repo of repos) {
+      const agents = row.agents.filter((a) => repoOf(a) === repo);
+      // Views before shells, as under the lead.
+      const tabs = row.tabs.filter((x) => repoOf(x) === repo).sort((x, y) => Number(y.view) - Number(x.view));
+      group(`agents:${repo ?? ""}`, repo ?? "Other", [...this.agentLines({ ...row, agents }, t, on, false), ...this.tabLines({ ...row, tabs }, t, on)],
+        agents, tabs, Boolean(repo));
+    }
     return out;
   }
 
@@ -966,10 +978,12 @@ export default class Workstreams extends View {
   // Lines under a row for every agent open in it, idle included, so the list doesn't shift as turns
   // end. The focused agent reads brighter rather than taking a highlight of its own; on Your turn,
   // so do the ones waiting on you (Tree marks those with their dot only).
-  agentLines(row, t, on) {
+  // Outside the Tree's repository groups, a workstream agent carries its repository instead.
+  agentLines(row, t, on, badge = row.kind === "ws") {
     const here = focused()?.tab;
     return row.agents.map((a) => {
-      const who = row.kind === "ws" && this.wsRepo(row, a) === "home" ? "Lead" : (a.program?.name ?? "").split(" ")[0];
+      const repo = row.kind === "ws" ? this.wsRepo(row, a) : null;
+      const who = repo === "home" ? "Lead" : (a.program?.name ?? "").split(" ")[0];
       return h_flex().id(`ag-${a.address}`).h(22).flex_none().pl(18).pr(8).gap(6).items_center().rounded(6).text_size(12).cursor_pointer()
         .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
         .on_click(() => run("pane.focus", { pane: a.pane }))
@@ -979,6 +993,7 @@ export default class Workstreams extends View {
         })
         .when(Boolean(who), (el) => el.child(div().flex_none().text_color(t.dim).child(who)))
         .child(div().flex_1().min_w(0).truncate().text_color((a.focused && a.tab === here) || (this.mode === "turn" && waiting(a)) ? t.foreground : t.muted).child(a.label))
+        .when(badge && Boolean(repo) && repo !== "home", (el) => el.child(div().flex_none().max_w(110).truncate().text_size(11).text_color(t.dim).child(repo)))
         .child(mark(t, a, true));
     });
   }
@@ -998,6 +1013,12 @@ export default class Workstreams extends View {
         })
         .when(Boolean(who), (el) => el.child(div().flex_none().text_color(t.dim).child(who)))
         .child(div().flex_1().min_w(0).truncate().text_color(tab.id === here ? t.foreground : t.muted).child(label)));
+  }
+
+  /** Repository groups follow the workstream's worktree order; anything with no known space goes last. */
+  repoRank(row, repo) {
+    const i = row.stream.worktrees.findIndex((w) => w.repo === repo);
+    return i < 0 ? Infinity : i;
   }
 
   wsRepo(row, a) {
