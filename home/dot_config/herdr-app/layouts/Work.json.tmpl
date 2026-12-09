@@ -1,5 +1,49 @@
 {
   "id": "root",
+  "options": {
+    "review_font": {
+      "kind": "choice",
+      "label": "Review font",
+      "description": "Font for code in the Review tab.",
+      "default": "terminal",
+      "choices": [
+        { "value": "terminal", "label": "Terminal font" },
+        { "value": "VictorMono NFM", "label": "Victor Mono" },
+        { "value": "FiraCode Nerd Font Mono", "label": "Fira Code" },
+        { "value": "Iosevka NFM", "label": "Iosevka" },
+        { "value": "IosevkaTermSlab NFM", "label": "Iosevka Slab" },
+        { "value": "Menlo", "label": "Menlo" }
+      ]
+    },
+    "review_font_size": {
+      "kind": "choice",
+      "label": "Review font size",
+      "description": "Size of code in the Review tab.",
+      "default": "terminal",
+      "choices": [
+        { "value": "terminal", "label": "Terminal size" },
+        { "value": "12", "label": "12" },
+        { "value": "13", "label": "13" },
+        { "value": "14", "label": "14" },
+        { "value": "15", "label": "15" },
+        { "value": "16", "label": "16" }
+      ]
+    },
+    "review_font_weight": {
+      "kind": "choice",
+      "label": "Review font weight",
+      "description": "Weight of code in the Review tab.",
+      "default": "400",
+      "choices": [
+        { "value": "terminal", "label": "Terminal weight" },
+        { "value": "300", "label": "Light" },
+        { "value": "400", "label": "Regular" },
+        { "value": "500", "label": "Medium" },
+        { "value": "600", "label": "Semibold" },
+        { "value": "700", "label": "Bold" }
+      ]
+    }
+  },
   "cloned_from": {
     "name": "main",
     "version": "0.1.12"
