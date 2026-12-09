@@ -829,7 +829,7 @@ export class DiffTab {
         .when(Boolean(target), (e) => e.on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openFileMenu(target); }))
         .child(div().text_color(t.dim).truncate().child(parts.length ? parts.join("/") + "/" : ""))
         .child(div().flex_none().max_w("70%").truncate().font_medium().child(name ?? ""))
-        .when(Boolean(f?.old), (e) => e.child(div().flex_shrink().min_w(0).ml(8).truncate().text_size(12).text_color(t.dim).child(`from ${f.old}`))))
+        .when(Boolean(f?.old), (e) => e.child(div().flex_shrink(1).min_w(0).ml(8).truncate().text_size(12).text_color(t.dim).child(`from ${f.old}`))))
       .when(Boolean(target) && !target.on && target.status !== "D", (e) => e.child(tool("file-code", "code", "Open in VS Code (o)", () => openInCode(target))))
       .when(Boolean(target), (e) => e.child(tool("file-actions", "ellipsis", "File actions", () => openFileMenu(target))))
       .when(Boolean(f), (e) => e
