@@ -6,7 +6,7 @@ import { exec, notify, openOverlay } from "herdr";
  * A changed file, in the Files mod's menu target shape.
  * @typedef {{ root: string, path: string, dir: false, on: string | null, top: string, status: string, agent: string | null }} FileTarget
  * `root` (and `top`) is the repository, `path` is relative to it, `on` is the machine (null here),
- * `status` is the change letter (A, M, D, U) and `agent` the session's preferred agent address.
+ * `status` is the change letter (A, M, D, R, U) and `agent` the session's preferred agent address.
  */
 
 /**

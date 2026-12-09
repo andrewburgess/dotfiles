@@ -8,7 +8,7 @@ import { palette } from "./palette.js";
 import { ask, submitReview } from "./ask.js";
 import {
   MOD, MODES, SESSIONS, TABS, TAB_ICONS, OPEN, CURRENT, COMMITS, prefs, setPref, zoom, git, storeBlob, reviewState, reviewCover, setReviewed,
-  draftsOf, setDrafts, historyOf, dismissSent, settlePending, pendingSent, describe, where,
+  draftsOf, setDrafts, historyOf, dismissSent, settlePending, pendingSent, describe, where, statusColor,
   ago, remoteOf, threadSpan, threadStatus, remoteItems, setThreadResolved,
 } from "./store.js";
 import { fileIcon } from "./icon-map.js";
@@ -193,7 +193,7 @@ export class DiffTab {
   /** Everything the shown diff depends on; a change reloads it. */
   loadKey(s, f) {
     if (!s || !f) return `none:${this.path}`;
-    return JSON.stringify([s.root, s.on, s.mode, s.scope?.id, s.diffArgs, f.path, f.sig, f.status, prefs().whitespace, this.since(s, f), f.generated && !this.shownGenerated.has(f.path)]);
+    return JSON.stringify([s.root, s.on, s.mode, s.scope?.id, s.diffArgs, f.path, f.old, f.sig, f.status, prefs().whitespace, this.since(s, f), f.generated && !this.shownGenerated.has(f.path)]);
   }
 
   /** Shows another commit in the Commit view (`older` or `newer`). */
@@ -312,9 +312,12 @@ export class DiffTab {
           else lines = [`@@ -0,0 +1,${text.split("\n").length} @@`, ...text.replace(/\n$/, "").split("\n").map((l) => `+${l}`)];
           text = null;
         } else {
-          const r = await git(s.root, s.on, ["diff", ...s.diffArgs, ...ws, "--no-ext-diff", "--no-textconv", "--no-color", "--", path]);
+          // A rename pairs only when both paths are in the pathspec.
+          const paths = f.old ? ["-M", "--", f.old, path] : ["--", path];
+          const r = await git(s.root, s.on, ["diff", ...s.diffArgs, ...ws, "--no-ext-diff", "--no-textconv", "--no-color", ...paths]);
           if (r.code !== 0) throw new Error(r.stderr);
-          lines = this.hunkLines(r.stdout, f.binary ? "Binary file changed" : ws.length ? "Only whitespace changed" : "No text diff available");
+          const none = f.binary ? "Binary file changed" : ws.length ? "Only whitespace changed" : f.old ? `Renamed from ${f.old} without changes` : "No text diff available";
+          lines = this.hunkLines(r.stdout, none);
         }
         if (this.loadKey(this.session(), this.file()) !== key) return;
         this.text = text;
@@ -820,12 +823,13 @@ export class DiffTab {
       .child(icon("hist-back", "←", this.back.length > 0, (_e, cx) => this.history(-1, cx)))
       .child(icon("hist-fwd", "→", this.fwd.length > 0, (_e, cx) => this.history(1, cx)))
       .child(div().w(1).h(18).mx(2).bg(t.border))
-      .when(Boolean(f), (e) => e.child(div().w(14).flex_none().text_size(13).text_color(f.status === "A" ? t.ansi2 : f.status === "D" || f.status === "U" ? t.ansi1 : t.blocked).child(f.status)))
+      .when(Boolean(f), (e) => e.child(div().w(14).flex_none().text_size(13).text_color(statusColor(t, f.status)).child(f.status)))
       .when(Boolean(this.path), (e) => e.child(image(fileIcon(this.path.split("/").pop(), settings().dark !== false)).size(18).flex_none()))
       .child(h_flex().id("file-path").flex_1().min_w(0).text_size(15)
         .when(Boolean(target), (e) => e.on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openFileMenu(target); }))
         .child(div().text_color(t.dim).truncate().child(parts.length ? parts.join("/") + "/" : ""))
-        .child(div().flex_none().max_w("70%").truncate().font_medium().child(name ?? "")))
+        .child(div().flex_none().max_w("70%").truncate().font_medium().child(name ?? ""))
+        .when(Boolean(f?.old), (e) => e.child(div().flex_shrink().min_w(0).ml(8).truncate().text_size(12).text_color(t.dim).child(`from ${f.old}`))))
       .when(Boolean(target) && !target.on && target.status !== "D", (e) => e.child(tool("file-code", "code", "Open in VS Code (o)", () => openInCode(target))))
       .when(Boolean(target), (e) => e.child(tool("file-actions", "ellipsis", "File actions", () => openFileMenu(target))))
       .when(Boolean(f), (e) => e

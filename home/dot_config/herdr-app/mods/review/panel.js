@@ -6,7 +6,7 @@ import { spaces, agents, exec, readTextFile, watchFolder, theme, settings, share
 import {
   MOD, MODES, BASES, COMMITS, OLD_REVIEWED, PREFS, SESSIONS, TABS, OPEN, CURRENT, prefs, setPref, git, location, liveTabs, panelWanted, repoKey,
   generatedPaths, signatures, treeBlobs, ABSENT, reviewState, reviewStates, setReviewed, setReviewedMany, draftsOf, setDrafts, historyOf, settlePending, pendingSent,
-  ago, remoteKey, remoteOf, fetchRemote, setRemote, shownThreads, threadStatus, threadSpan, reviewWord,
+  ago, remoteKey, remoteOf, fetchRemote, setRemote, shownThreads, threadStatus, threadSpan, reviewWord, statusColor,
 } from "./store.js";
 import { submitReview } from "./ask.js";
 import { fileIcon, folderIcon } from "./icon-map.js";
@@ -27,24 +27,37 @@ const POLL_MS = 60000;
 const IGNORED = /(^|\/)(node_modules|\.git\/(objects|logs|lfs))(\/|$)/;
 const countLines = (text) => text ? text.split("\n").length - Number(text.endsWith("\n")) : 0;
 
+/** `--numstat -z` stats by path. A rename's entry has an empty path followed by its old and new paths. */
 function parseNumstat(stdout, stats = {}) {
-  for (const entry of stdout.split("\0")) {
-    const [a, d, ...parts] = entry.split("\t");
+  const entries = stdout.split("\0");
+  for (let i = 0; i < entries.length; i++) {
+    const [a, d, ...parts] = entries[i].split("\t");
     if (!parts.length) continue;
-    const path = parts.join("\t"), old = stats[path] ?? { add: 0, del: 0 };
+    let path = parts.join("\t");
+    if (!path) { path = entries[i + 2] ?? ""; i += 2; }
+    const old = stats[path] ?? { add: 0, del: 0 };
     stats[path] = { add: old.add + (Number(a) || 0), del: old.del + (Number(d) || 0), binary: a === "-" };
   }
   return stats;
 }
 
+/** `--name-status -z` entries `{ code, path, old }`; `old` is set only for renames and copies. */
 function parseNameStatus(stdout) {
   const parts = stdout.split("\0"), out = [];
-  for (let i = 0; i + 1 < parts.length; i += 2) if (parts[i]) out.push({ code: parts[i], path: parts[i + 1] });
+  for (let i = 0; i + 1 < parts.length;) {
+    const code = parts[i];
+    if (!code) { i++; continue; }
+    if (code[0] === "R" || code[0] === "C") { out.push({ code, old: parts[i + 1], path: parts[i + 2] }); i += 3; }
+    else { out.push({ code, path: parts[i + 1] }); i += 2; }
+  }
   return out;
 }
 
-const letter = (code) => code[0] === "U" ? "U" : code[0] === "D" ? "D" : code[0] === "A" ? "A" : "M";
+const letter = (code) => code[0] === "U" ? "U" : code[0] === "D" ? "D" : code[0] === "A" ? "A" : code[0] === "R" ? "R" : "M";
 
+/** Changed files from a name-status and numstat pair; renamed files keep their old path as `old`. */
+const changedFiles = (names, stats) => parseNameStatus(names).map(({ code, path, old }) =>
+  ({ path, ...(old && code[0] === "R" ? { old } : {}), status: letter(code), fresh: false, ...(stats[path] ?? { add: 0, del: 0 }) }));
 /**
  * Folders and files as a tree, folders first. A folder holding only one folder is shown
  * as one row ("src/lib").
@@ -228,10 +241,10 @@ export class Panel {
         const { diffArgs, info, empty, scope } = found, files = found.files.slice(0, 1000), target = found.target ?? null;
         const [sigs, bases, generated] = await Promise.all([
           signatures(root, on, files, target).catch(() => ({})),
-          found.from ? treeBlobs(root, on, found.from, files.filter((f) => f.status !== "A").map((f) => f.path)).catch(() => ({})) : {},
+          found.from ? treeBlobs(root, on, found.from, files.filter((f) => f.status !== "A").map((f) => f.old ?? f.path)).catch(() => ({})) : {},
           generatedPaths(root, on, files.map((f) => f.path)).catch(() => new Set()),
         ]);
-        for (const f of files) { f.sig = sigs[f.path] ?? null; f.base = bases[f.path] ?? ABSENT; f.generated = generated.has(f.path); }
+        for (const f of files) { f.sig = sigs[f.path] ?? null; f.base = bases[f.old ?? f.path] ?? ABSENT; f.generated = generated.has(f.path); }
         // Untracked files have no numstat; count their lines here.
         for (const f of files.filter((f) => f.fresh && !f.add && !f.generated).slice(0, 100)) {
           const text = await readTextFile(`${root}/${f.path}`, { on }).catch(() => null);
@@ -268,13 +281,12 @@ export class Panel {
 
   async baseFiles(g, { base, from, branch, info }) {
     const [num, names, untracked] = await Promise.all([
-      g(["diff", from, "--numstat", "-z", "--no-renames"]),
-      g(["diff", from, "--name-status", "-z", "--no-renames"]),
+      g(["diff", from, "--numstat", "-z", "-M"]),
+      g(["diff", from, "--name-status", "-z", "-M"]),
       g(["ls-files", "--others", "--exclude-standard", "-z"]),
     ]);
     for (const r of [num, names, untracked]) if (r.code !== 0) throw new Error(r.stderr);
-    const stats = parseNumstat(num.stdout);
-    const files = parseNameStatus(names.stdout).map(({ code, path }) => ({ path, status: letter(code), fresh: false, ...(stats[path] ?? { add: 0, del: 0 }) }))
+    const files = changedFiles(names.stdout, parseNumstat(num.stdout))
       .concat(untracked.stdout.split("\0").filter(Boolean).map((path) => ({ path, status: "A", fresh: true, add: 0, del: 0 })));
     return { files, diffArgs: [from], from, branch, info, empty: `No changes against ${base}`,
       scope: { id: base, words: `all changes on ${branch ?? "HEAD"} since it left ${base} (merge base ${from.slice(0, 7)}), committed or not` } };
@@ -293,12 +305,11 @@ export class Panel {
     // A root commit has no parent; diff it against the empty tree.
     const parent = commit.parent ?? (await g(["hash-object", "-t", "tree", "/dev/null"])).stdout.trim();
     const [num, names] = await Promise.all([
-      g(["diff", parent, commit.sha, "--numstat", "-z", "--no-renames"]),
-      g(["diff", parent, commit.sha, "--name-status", "-z", "--no-renames"]),
+      g(["diff", parent, commit.sha, "--numstat", "-z", "-M"]),
+      g(["diff", parent, commit.sha, "--name-status", "-z", "-M"]),
     ]);
     for (const r of [num, names]) if (r.code !== 0) throw new Error(r.stderr);
-    const stats = parseNumstat(num.stdout);
-    const files = parseNameStatus(names.stdout).map(({ code, path }) => ({ path, status: letter(code), fresh: false, ...(stats[path] ?? { add: 0, del: 0 }) }));
+    const files = changedFiles(names.stdout, parseNumstat(num.stdout));
     const n = commits.indexOf(commit);
     return { files, diffArgs: [parent, commit.sha], from: parent, target: commit.sha, branch, info, commits, commit, empty: "This commit changed no files",
       scope: { id: commit.sha, words: `commit ${commit.short} "${commit.subject}" (${commits.length - n} of ${commits.length} on ${branch ?? "HEAD"} since ${base})` } };
@@ -398,7 +409,7 @@ export class Panel {
       key: this.reviewKey(), label: this.commit ? `${this.commit.short} ${this.commit.subject}` : this.info?.text ?? null, agent: this.lastAgent[this.space] ?? null,
       head: this.head ?? null, remote: remoteKey(this.on, this.root), repo: repoKey(this.on, this.root), target: this.target ?? null, branch: this.branch ?? null,
       commitNav: this.commit ? { older: this.commits[this.commits.indexOf(this.commit) + 1]?.sha ?? null, newer: this.commits[this.commits.indexOf(this.commit) - 1]?.sha ?? null, newest: this.commits[0].sha } : null,
-      files: this.files.map(({ path, status, fresh, add, del, binary, sig, base, generated }) => ({ path, status, fresh: Boolean(fresh), add, del, binary: Boolean(binary), sig, base, generated })),
+      files: this.files.map(({ path, old, status, fresh, add, del, binary, sig, base, generated }) => ({ path, old, status, fresh: Boolean(fresh), add, del, binary: Boolean(binary), sig, base, generated })),
       order: this.ordered().map((f) => f.path),
     };
   }
@@ -580,7 +591,7 @@ export class Panel {
       .when(shown, (e) => e.bg(t.selected)).hover((st) => st.bg(t.hover)).on_click((_e, cx) => this.openFile(f.path, cx))
       .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openFileMenu(fileTarget(s, f)); })
       .child(div().id(`reviewed-${f.path}`).cursor_pointer().on_click((_e, cx) => { cx.stop_propagation(); this.toggleReviewed(f, cx); }).child(this.box(t, state)))
-      .child(div().w(12).flex_none().text_size(13).text_color(f.status === "A" ? t.ansi2 : f.status === "D" || f.status === "U" ? t.ansi1 : t.blocked).child(f.status))
+      .child(div().id(`status-${f.path}`).w(12).flex_none().text_size(13).text_color(statusColor(t, f.status)).when(Boolean(f.old), (e) => e.tooltip(`Renamed from ${f.old}`)).child(f.status))
       .child(image(fileIcon(name, ctx.dark)).size(16).flex_none())
       .child(h_flex().flex_1().min_w(0).when(state === "done" || f.generated, (e) => e.opacity(0.6))
         .when(!ctx.tree && parts.length > 0, (e) => e.child(div().min_w(0).text_color(t.dim).truncate().child(parts.join("/") + "/")))

@@ -190,7 +190,16 @@ const node = (sig) => !sig || sig === "deleted" ? ABSENT : sig;
 /** Most reviewed changes kept per file; the oldest go first. */
 const MAX_EDGES = 40;
 
-const edgesOf = (session, path) => (shared(REVIEWED) ?? {})[session?.repo]?.[path] ?? [];
+/**
+ * A file's reviewed changes. A renamed file also counts those recorded under its old path, so
+ * commits reviewed before the rename still cover the Branch view.
+ * @param marks The repo's marks `{ [path]: Edge[] }`
+ */
+const fileEdges = (marks, file) => file.old ? [...(marks[file.path] ?? []), ...(marks[file.old] ?? [])] : marks[file.path] ?? [];
+const edgesOf = (session, file) => fileEdges((shared(REVIEWED) ?? {})[session?.repo] ?? {}, file);
+
+/** Color of a change letter (A, D, U, R or M). */
+export const statusColor = (t, status) => status === "A" ? t.ansi2 : status === "D" || status === "U" ? t.ansi1 : status === "R" ? t.accent : t.blocked;
 
 /** Blobs reachable from `start` by following reviewed changes: `{ depth, at }` (steps from `start`, when that step was reviewed). */
 function reach(edges, start) {
@@ -210,7 +219,7 @@ function reach(edges, start) {
  *   (for a "changes since your review" diff) and `at` when it was reviewed; both null if there is none
  * @param edges The file's reviewed changes; pass them when already read, since reading shared marks copies every repo's
  */
-export function reviewCover(session, file, edges = edgesOf(session, file.path)) {
+export function reviewCover(session, file, edges = edgesOf(session, file)) {
   if (!edges.length) return { state: "none", since: null, at: null };
   const from = node(file.base), to = node(file.sig), seen = reach(edges, from);
   if (seen.has(to) && from !== to) return { state: "done", since: null, at: seen.get(to).at };
@@ -229,7 +238,7 @@ export const reviewState = (session, file) => reviewCover(session, file).state;
  */
 export function reviewStates(session, files) {
   const marks = (shared(REVIEWED) ?? {})[session?.repo] ?? {};
-  return new Map(files.map((f) => [f.path, marks[f.path]?.length ? reviewCover(session, f, marks[f.path]).state : "none"]));
+  return new Map(files.map((f) => { const edges = fileEdges(marks, f); return [f.path, edges.length ? reviewCover(session, f, edges).state : "none"]; }));
 }
 
 /**
@@ -268,19 +277,19 @@ export async function setReviewedMany(session, files, done) {
   if (!session?.repo) return;
   const sigs = done ? await storeBlobs(session, files) : {};
   const all = { ...(shared(REVIEWED) ?? {}) }, marks = { ...(all[session.repo] ?? {}) }, at = Date.now();
+  const put = (path, next) => { if (next.length) marks[path] = next; else delete marks[path]; };
   for (const file of files) {
-    const from = node(file.base), list = marks[file.path] ?? [];
-    let next;
+    const from = node(file.base);
     if (done) {
       if (!sigs[file.path]) continue;
-      const to = node(sigs[file.path]);
-      next = [...list.filter((e) => e.from !== from || e.to !== to), { from, to, at, view: session.key }].slice(-MAX_EDGES);
+      const to = node(sigs[file.path]), list = marks[file.path] ?? [];
+      put(file.path, [...list.filter((e) => e.from !== from || e.to !== to), { from, to, at, view: session.key }].slice(-MAX_EDGES));
     } else {
       // Edges on a chain from `from` to `to`: their start is reachable from `from` and `to` is reachable from their end.
-      const to = node(file.sig), ahead = reach(list, from);
-      next = list.filter((e) => !(ahead.has(e.from) && reach(list, e.to).has(to)));
+      const edges = fileEdges(marks, file), to = node(file.sig), ahead = reach(edges, from);
+      const onChain = (e) => ahead.has(e.from) && reach(edges, e.to).has(to);
+      for (const path of file.old ? [file.path, file.old] : [file.path]) put(path, (marks[path] ?? []).filter((e) => !onChain(e)));
     }
-    if (next.length) marks[file.path] = next; else delete marks[file.path];
   }
   if (Object.keys(marks).length) all[session.repo] = marks; else delete all[session.repo];
   const month = Date.now() - 30 * 86400000;
@@ -334,11 +343,11 @@ export function settlePending() {
   setDrafts(pending.key, draftsOf(pending.key).filter((c) => !sent.has(c.id)));
 }
 
-/** A file's change in words: "added, binary", "modified, +3 −1". */
+/** A file's change in words: "added, binary", "modified, +3 −1", "renamed from a.ts, +1 −1". */
 export function describe(session, path) {
   const f = session?.files.find((f) => f.path === path);
   if (!f) return "no longer changed";
-  const what = f.status === "A" ? "added" : f.status === "D" ? "deleted" : f.status === "U" ? "conflict" : "modified";
+  const what = f.status === "A" ? "added" : f.status === "D" ? "deleted" : f.status === "U" ? "conflict" : f.old ? `renamed from ${f.old}` : "modified";
   return f.binary ? `${what}, binary` : f.add || f.del ? `${what}, +${f.add} −${f.del}` : what;
 }
 
