@@ -223,6 +223,9 @@ export function reviewCover(session, file, edges = edgesOf(session, file)) {
   if (!edges.length) return { state: "none", since: null, at: null };
   const from = node(file.base), to = node(file.sig), seen = reach(edges, from);
   if (seen.has(to) && from !== to) return { state: "done", since: null, at: seen.get(to).at };
+  // Same content on both sides (a pure rename or a mode change): reviewing it records that exact change.
+  const same = from === to ? edges.find((e) => e.from === from && e.to === to) : null;
+  if (same) return { state: "done", since: null, at: same.at };
   // The furthest reviewed content along the chain, the newest review breaking ties.
   let since = null, best = null;
   for (const [blob, r] of seen) if (blob !== from && blob !== ABSENT && (!best || r.depth > best.depth || (r.depth === best.depth && r.at > best.at))) { since = blob; best = r; }
