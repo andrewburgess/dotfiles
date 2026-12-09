@@ -2,7 +2,7 @@
 // with line comments, reviewed marks, hidden-context expansion and file navigation.
 import { div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
-import { exec, readTextFile, theme, settings, shared, setShared, props, nextCommand, run, notify } from "herdr";
+import { exec, readTextFile, theme, settings, layoutOptions, shared, setShared, props, nextCommand, run, notify } from "herdr";
 import { tokenize, languageOf } from "./highlight.js";
 import { palette } from "./palette.js";
 import { ask, submitReview } from "./ask.js";
@@ -14,14 +14,22 @@ import {
 import { fileIcon } from "./icon-map.js";
 import { fileTarget, openFileMenu, openInCode } from "./file-actions.js";
 
-/** Diff text size, from the terminal font size setting (px at zoom 1). */
-const font = () => Number(settings().font_size) || 14;
+/**
+ * A review font option from the active layout (Settings › Look).
+ * @param key Option key declared in the layout's `options`.
+ * @returns The chosen value, or null when it follows the terminal or the layout doesn't declare it.
+ */
+const reviewOption = (key) => { const v = layoutOptions()[key]; return typeof v === "string" && v !== "terminal" ? v : null; };
+/** Diff text size (px at zoom 1): the review option, else the terminal font size. */
+const font = () => Number(reviewOption("review_font_size")) || Number(settings().font_size) || 14;
 /** Row height for the diff text size. */
 const row = () => Math.round(font() * 1.7);
 /** Approximate advance of one monospace character at the diff's text size. */
 const charW = () => font() * 0.62;
-/** The terminal font, which the diff is drawn in. */
-const family = () => settings().font ?? settings().font_family ?? "JetBrains Mono";
+/** The diff's font: the review option, else the terminal font. */
+const family = () => reviewOption("review_font") ?? settings().font ?? settings().font_family ?? "JetBrains Mono";
+/** The diff's text weight: the review option, else the terminal weight when it's chosen, else regular. */
+const weight = () => { const v = layoutOptions().review_font_weight; return Number(v === "terminal" ? settings().font_weight : v) || 400; };
 /** Width of the +/− column beside the line numbers. */
 const SIGN_W = 16;
 /** Approximate height of the comment box, for flipping it above the clicked line near the bottom. */
@@ -965,7 +973,7 @@ export class DiffTab {
     const generated = this.placeholder === "generated";
     const missing = s && this.path && !f;
 
-    const diffArea = div().id("changes-diff-area").flex_1().min_h(0).relative().overflow_hidden().font_family(family()).text_size(font())
+    const diffArea = div().id("changes-diff-area").flex_1().min_h(0).relative().overflow_hidden().font_family(family()).font_weight(weight()).text_size(font())
       .on_scroll_wheel((e, cx) => this.scrollDiff(e, cx))
       .on_mouse_down("left", (e) => {
         const z = zoom(), l = e.local_position;
