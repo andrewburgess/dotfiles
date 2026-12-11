@@ -2,8 +2,8 @@
 // and the rest of its metadata. Props: { filter: "<extra task filter>" } (optional).
 
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, TextView } from "gpui-base";
-import { exec, props, theme, notify, watchFolder, window } from "herdr";
+import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, TextView } from "gpui-base";
+import { exec, props, theme, notify, watchFolder, window, run, focused, spaces } from "herdr";
 
 const RC = ["rc.verbose:nothing", "rc.confirmation:off", "rc.hooks:off", "rc.gc:0"];
 const FALLBACK_REFRESH_MS = 5 * 60 * 1000;
@@ -108,6 +108,10 @@ export default class Taskwarrior extends View {
     this.annotating = null;
     this.note = InputState.new({ placeholder: "Add an annotation…" });
     this.note.on("submit", (_e, cx) => this.annotate(cx));
+    this.launching = null;
+    this.context = TextareaState.new({ placeholder: "Additional context (optional)…", rows: 3 });
+    this.context.set_auto_grow(3, 10);
+    this.context.on("submit", (_e, cx) => { this.launch(); cx.notify(); });
     this.refresh(cx);
     this.watch(cx);
     cx.timer.every(FALLBACK_REFRESH_MS, (cx) => this.refresh(cx));
@@ -199,6 +203,27 @@ export default class Taskwarrior extends View {
     this.act(cx, task, ["annotate", "--", text], "Annotated");
   }
 
+  /** Starts the task and opens the context box for a review session. */
+  start(cx, task) {
+    this.act(cx, task, ["start"], "Started");
+    this.annotating = null;
+    this.launching = task.uuid;
+    this.context.set_value("");
+    this.context.focus();
+  }
+
+  /** Opens a Claude tab in the focused space that reviews the task, followed by any typed context. */
+  launch() {
+    const uuid = this.launching;
+    if (!uuid) return;
+    const task = this.tasks.find((x) => x.uuid === uuid);
+    const prompt = [`review taskwarrior item ${uuid}`, this.context.value().trim()].filter(Boolean).join("\n\n");
+    const space = focused()?.space ?? spaces().find((s) => s.active)?.id;
+    run("tab.new", { name: task ? `task #${task.id}` : "task review", space, argv: ["claude", prompt] });
+    this.launching = null;
+    this.context.set_value("");
+  }
+
   actionButton(t, id, label, color, action) {
     return div().id(id).px(8).h(24).flex().flex_none().items_center().rounded(6).text_size(13)
       .border_1().border_color(t.border).bg(t.surface).text_color(color)
@@ -209,22 +234,35 @@ export default class Taskwarrior extends View {
 
   actions(t, task) {
     const id = task.uuid;
-    if (this.busy === id) return div().text_size(13).text_color(t.dim).child("Working…");
     const confirming = this.confirmDone === id;
-    return v_flex().gap(6)
-      .child(h_flex().gap(5).flex_wrap()
+    const buttons = this.busy === id ? div().text_size(13).text_color(t.dim).child("Working…")
+      : h_flex().gap(5).flex_wrap()
         .child(task.start
           ? this.actionButton(t, `stop-${id}`, "Stop", t.muted, (cx) => this.act(cx, task, ["stop"], "Stopped"))
-          : this.actionButton(t, `start-${id}`, "Start", t.working, (cx) => this.act(cx, task, ["start"], "Started")))
+          : this.actionButton(t, `start-${id}`, "Start…", t.working, (cx) => this.start(cx, task)))
         .child(this.actionButton(t, `annotate-${id}`, this.annotating === id ? "Cancel note" : "Annotate", t.muted, () => {
           this.annotating = this.annotating === id ? null : id;
           this.note.set_value("");
-          if (this.annotating) this.note.focus();
+          if (this.annotating) { this.launching = null; this.note.focus(); }
         }))
         .child(this.actionButton(t, `done-${id}`, confirming ? "Confirm done" : "Done", confirming ? t.accent_foreground : t.idle,
           (cx) => { if (confirming) this.act(cx, task, ["done"], "Completed"); else this.confirmDone = id; })
           .when(confirming, (el) => el.bg(t.accent).border_color(t.accent).hover((s) => s.bg(t.accent))))
-        .when(confirming, (el) => el.child(this.actionButton(t, `done-cancel-${id}`, "Keep", t.muted, () => { this.confirmDone = null; }))))
+        .when(confirming, (el) => el.child(this.actionButton(t, `done-cancel-${id}`, "Keep", t.muted, () => { this.confirmDone = null; })));
+    return v_flex().gap(6)
+      .child(buttons)
+      .when(this.launching === id, (el) => el.child(v_flex().id(`launch-${id}`).gap(6).p(8).rounded(8)
+        .border_1().border_color(t.accent).bg(t.background)
+        .on_click((_e, cx) => cx.stop_propagation())
+        .child(div().text_size(13).text_color(t.foreground).child(`Review session for #${task.id}`))
+        .child(Textarea.new(this.context).w_full().px(9).py(6).rounded(7).border_1().border_color(t.input)
+          .bg(t.surface).text_size(14).text_color(t.foreground))
+        .child(h_flex().gap(5)
+          .child(div().id(`launch-go-${id}`).px(10).h(24).flex().items_center().rounded(6).text_size(13).font_semibold()
+            .bg(t.solid).text_color(t.solid_foreground).hover((s) => s.opacity(0.88))
+            .on_click((_e, cx) => { cx.stop_propagation(); this.launch(); cx.notify(); })
+            .child("Launch"))
+          .child(this.actionButton(t, `launch-cancel-${id}`, "Cancel", t.muted, () => { this.launching = null; })))))
       .when(this.annotating === id, (el) => el.child(h_flex().id(`note-${id}`).gap(5).items_center()
         .on_click((_e, cx) => cx.stop_propagation())
         .child(Input.new(this.note).flex_1().h(30).px(9).rounded(7).border_1().border_color(t.input)
